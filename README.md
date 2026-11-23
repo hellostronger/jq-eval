@@ -4,6 +4,21 @@ RAG/LLM系统智能评估平台，支持多系统适配、指标市场、数据�
 
 ## 快速开始
 
+### 0. 一键启动（Windows，推荐）
+
+```bat
+start.bat
+```
+
+双击或命令行运行即可：自动拉起后端 API(8000)、Celery worker、前端(3000)
+三个独立窗口（各自日志可见，关窗即停该服务），就绪后自动打开浏览器。
+已运行的组件自动跳过（按端口判断），停止全部服务运行 `stop.bat`。
+
+> 前置条件：`backend/.venv` 虚拟环境与 `frontend/node_modules` 已就绪，
+> 缺失时脚本会给出提示或自动执行 `npm install`。
+> 注意：本地 dev 与部署容器共用一台 Redis，队列库号经 `.env` 的
+> `CELERY_BROKER_DB`/`CELERY_RESULT_DB` 隔离（默认 1/2），避免多环境互相抢占任务。
+
 ### 1. 启动中间件
 
 ```bash
