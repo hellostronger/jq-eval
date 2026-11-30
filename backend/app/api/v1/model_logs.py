@@ -135,6 +135,7 @@ async def list_logs(
     is_replay: Optional[bool] = None,
     source: Optional[str] = None,
     mapping_id: Optional[UUID] = None,
+    search: Optional[str] = None,
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db)
@@ -154,6 +155,13 @@ async def list_logs(
         query = query.where(ModelRequestLog.source == source)
     if mapping_id:
         query = query.where(ModelRequestLog.mapping_id == mapping_id)
+    if search:
+        keyword = f"%{search.strip()}%"
+        query = query.where(
+            ModelRequestLog.prompt.ilike(keyword)
+            | ModelRequestLog.response.ilike(keyword)
+            | ModelRequestLog.error_message.ilike(keyword)
+        )
 
     # 获取总数
     count_query = select(func.count()).select_from(query.subquery())
@@ -196,13 +204,30 @@ async def list_logs(
 @router.get("/stats", response_model=LogStatsResponse)
 async def get_stats(
     model_id: Optional[UUID] = None,
+    request_type: Optional[str] = None,
+    status: Optional[str] = None,
+    source: Optional[str] = None,
+    search: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
-    """获取日志统计信息（所有聚合均应用相同的 model_id 过滤，与列表页口径一致）"""
+    """获取日志统计信息（所有聚合均应用与列表页相同的过滤条件，口径一致）"""
     # 统一过滤条件（列表页与统计页共用同一套筛选语义）
     def _apply_filters(query):
         if model_id:
             query = query.where(ModelRequestLog.model_id == model_id)
+        if request_type:
+            query = query.where(ModelRequestLog.request_type == request_type)
+        if status:
+            query = query.where(ModelRequestLog.status == status)
+        if source:
+            query = query.where(ModelRequestLog.source == source)
+        if search:
+            keyword = f"%{search.strip()}%"
+            query = query.where(
+                ModelRequestLog.prompt.ilike(keyword)
+                | ModelRequestLog.response.ilike(keyword)
+                | ModelRequestLog.error_message.ilike(keyword)
+            )
         return query
 
     # 基础查询

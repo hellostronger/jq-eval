@@ -104,6 +104,8 @@ const LogsTab: React.FC = () => {
   const [selectedType, setSelectedType] = useState<string | null>(null)
   const [selectedStatus, setSelectedStatus] = useState<string | null>(null)
   const [selectedSource, setSelectedSource] = useState<string | null>(null)
+  const [searchInput, setSearchInput] = useState('')
+  const [searchKeyword, setSearchKeyword] = useState<string | null>(null)
 
   const [detailDrawerVisible, setDetailDrawerVisible] = useState(false)
   const [selectedLog, setSelectedLog] = useState<LogRecord | null>(null)
@@ -133,17 +135,25 @@ const LogsTab: React.FC = () => {
   const pageSize = 20
 
   const fetchModels = async () => {
-    try {
-      const data = await getModels('llm')
-      setModels(data)
-    } catch (e) {
-      // 错误已在拦截器处理
-    }
+    // 日志不止 LLM：embedding/reranker 的映射调用同样落库，模型筛选必须能选到它们
+    const types = ['llm', 'embedding', 'reranker'] as const
+    const results = await Promise.allSettled(types.map(t => getModels(t)))
+    const loaded: ModelOption[] = []
+    results.forEach(r => {
+      if (r.status === 'fulfilled') loaded.push(...r.value)
+    })
+    setModels(loaded)
   }
 
   const fetchStats = async () => {
     try {
-      const data = await getLogStats(selectedModelId ?? undefined)
+      const data = await getLogStats({
+        model_id: selectedModelId ?? undefined,
+        request_type: selectedType ?? undefined,
+        status: selectedStatus ?? undefined,
+        source: selectedSource ?? undefined,
+        search: searchKeyword ?? undefined,
+      })
       setStats(data)
     } catch (e) {
       // 错误已在拦截器处理
@@ -162,6 +172,7 @@ const LogsTab: React.FC = () => {
         request_type: selectedType ?? undefined,
         status: selectedStatus ?? undefined,
         source: selectedSource ?? undefined,
+        search: searchKeyword ?? undefined,
         skip: page * pageSize,
         limit: pageSize,
       })
@@ -180,7 +191,7 @@ const LogsTab: React.FC = () => {
   useEffect(() => {
     fetchLogs()
     fetchStats()
-  }, [selectedModelId, selectedType, selectedStatus, selectedSource, page])
+  }, [selectedModelId, selectedType, selectedStatus, selectedSource, searchKeyword, page])
 
   const showReplayModal = (logId: string) => {
     setReplayLogId(logId)
@@ -346,6 +357,20 @@ const LogsTab: React.FC = () => {
     },
   ]
 
+  // 模型下拉按类型分组（日志覆盖 LLM / Embedding / Reranker 三类模型）
+  const MODEL_TYPE_LABELS: Record<string, string> = { llm: 'LLM', embedding: 'Embedding', reranker: 'Reranker' }
+  const modelGroups = (['llm', 'embedding', 'reranker'] as const)
+    .map(t => ({
+      label: MODEL_TYPE_LABELS[t],
+      options: models.filter(m => m.model_type === t).map(m => ({ value: m.id, label: m.name })),
+    }))
+    .filter(group => group.options.length > 0)
+
+  const applySearch = (kw: string) => {
+    setSearchKeyword(kw.trim() || null)
+    setPage(0)
+  }
+
   return (
     <>
       {stats && (
@@ -371,10 +396,12 @@ const LogsTab: React.FC = () => {
         <Select
           placeholder="选择模型"
           allowClear
-          style={{ width: 200 }}
+          showSearch
+          optionFilterProp="label"
+          style={{ width: 220 }}
           value={selectedModelId}
           onChange={(v) => { setSelectedModelId(v); setPage(0) }}
-          options={models.map(m => ({ value: m.id, label: m.name }))}
+          options={modelGroups}
         />
         <Select
           placeholder="请求类型"
@@ -410,6 +437,17 @@ const LogsTab: React.FC = () => {
             { value: 'direct', label: '直接调用' },
             { value: 'mapping', label: '映射调用' },
           ]}
+        />
+        <Input.Search
+          placeholder="搜索提示词 / 响应 / 错误信息"
+          allowClear
+          style={{ width: 240 }}
+          value={searchInput}
+          onChange={(e) => {
+            setSearchInput(e.target.value)
+            if (!e.target.value) applySearch('') // 清空即恢复全部
+          }}
+          onSearch={(v) => applySearch(v)}
         />
         <Button onClick={() => showBatchReplayModal()} disabled={selectedRowKeys.length === 0}>
           批量回放 ({selectedRowKeys.length})

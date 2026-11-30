@@ -67,7 +67,7 @@ export interface ModelLog {
   created_at: string
 }
 
-export const getModelLogs = (params?: { model_id?: string; request_type?: string; status?: string; is_replay?: boolean; source?: string; mapping_id?: string; skip?: number; limit?: number }) => {
+export const getModelLogs = (params?: { model_id?: string; request_type?: string; status?: string; is_replay?: boolean; source?: string; mapping_id?: string; search?: string; skip?: number; limit?: number }) => {
   return request.get<{ items: ModelLog[]; total: number }>('/model-logs', { params })
 }
 
@@ -100,7 +100,7 @@ export const deleteLog = (logId: string) => {
   return request.delete(`/model-logs/${logId}`)
 }
 
-export const getLogStats = (modelId?: string) => {
+export const getLogStats = (params?: { model_id?: string; request_type?: string; status?: string; source?: string; search?: string }) => {
   return request.get<{
     total_logs: number
     logs_by_model: Record<string, number>
@@ -110,7 +110,7 @@ export const getLogStats = (modelId?: string) => {
     replay_count: number
     token_usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
     logs_with_usage?: number
-  }>('/model-logs/stats', { params: modelId ? { model_id: modelId } : undefined })
+  }>('/model-logs/stats', { params })
 }
 
 // 模型映射服务API
