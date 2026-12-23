@@ -124,6 +124,10 @@ const RAGSystems: React.FC = () => {
       pipeline_ids: Array.isArray(config.pipeline_ids) ? config.pipeline_ids.join(',') : (config.pipeline_ids || ''),
       ingest_profile: config.ingest_profile ? JSON.stringify(config.ingest_profile, null, 2) : '',
       llm_model_id: config.llm_model_id || '',
+      // jq-memory 记忆网关字段（scope / top_k / budget_tokens）
+      ...(config.scope ? { scope: config.scope } : {}),
+      ...(config.top_k ? { top_k: config.top_k } : {}),
+      ...(config.budget_tokens ? { budget_tokens: config.budget_tokens } : {}),
       model_name: config.model_name || '',
       provider: config.provider || 'openai',
       is_active: config.is_active ?? true,
@@ -194,6 +198,17 @@ const RAGSystems: React.FC = () => {
           ...(pipelineIds && pipelineIds.length ? { pipeline_ids: pipelineIds } : {}),
           ...(ingestProfile ? { ingest_profile: ingestProfile } : {}),
           ...(values.llm_timeout ? { llm_timeout: Number(values.llm_timeout) } : {}),
+          // jq-memory 记忆网关：答题 LLM 复用 jq-eval 的 Model 配置（只存 id，不存明文 Key）
+          ...(values.system_type === 'jq_memory'
+            ? {
+                ...(values.llm_model_id ? { llm_model_id: values.llm_model_id } : {}),
+                ...(values.scope ? { scope: values.scope } : {}),
+                ...(values.top_k ? { top_k: Number(values.top_k) } : {}),
+                ...(values.budget_tokens ? { budget_tokens: Number(values.budget_tokens) } : {}),
+                ...(values.temperature !== undefined && values.temperature !== '' ? { temperature: Number(values.temperature) } : {}),
+                ...(values.max_tokens ? { max_tokens: Number(values.max_tokens) } : {}),
+              }
+            : {}),
         }
       }
 
@@ -383,6 +398,7 @@ const RAGSystems: React.FC = () => {
     { value: 'n8n', label: 'n8n' },
     { value: 'custom', label: '自定义' },
     { value: 'generic', label: '通用 HTTP（自定义 profile）' },
+    { value: 'jq_memory', label: 'jq-memory 记忆网关（记忆评测）' },
     { value: 'direct_llm', label: '直连LLM' },
     // 后端接入清单里的新类型自动出现，避免新增连接器还要改前端
     ...connectorTypes.map(t => ({
@@ -452,6 +468,7 @@ const RAGSystems: React.FC = () => {
                   flowise: 'http://localhost:3000',
                   dbgpt: 'http://localhost:5670',
                   langflow: 'http://localhost:7860',
+                  jq_memory: 'http://127.0.0.1:8787',
                 }
                 if (defaults[value] && !form.getFieldValue('api_endpoint')) {
                   form.setFieldValue('api_endpoint', defaults[value])
@@ -505,7 +522,9 @@ const RAGSystems: React.FC = () => {
                     ? 'Access Token'
                     : selectedSystemType === 'llm_wiki'
                       ? '本地 API Token'
-                      : 'API Key'
+                      : selectedSystemType === 'jq_memory'
+                        ? 'Bearer Token'
+                        : 'API Key'
                 }
                 rules={[{ required: true }]}
               >
@@ -515,7 +534,9 @@ const RAGSystems: React.FC = () => {
                       ? 'pat_xxx'
                       : selectedSystemType === 'llm_wiki'
                         ? 'Settings → API + MCP 里生成的 token'
-                        : 'API Key'
+                        : selectedSystemType === 'jq_memory'
+                          ? 'tok_xxx（由 jq-memory 的 auth 配置签发）'
+                          : 'API Key'
                   }
                 />
               </Form.Item>
@@ -608,6 +629,45 @@ const RAGSystems: React.FC = () => {
                 >
                   <Input.TextArea rows={6} placeholder='{"ask":{"method":"POST","path":"/v1/chat","body":{"question":"{{question}}"},"answer_path":"answer"}}' />
                 </Form.Item>
+              )}
+
+              {selectedSystemType === 'jq_memory' && (
+                <>
+                  <Form.Item
+                    name="llm_model_id"
+                    label="答题 LLM"
+                    rules={[{ required: true, message: '请选择答题 LLM 模型' }]}
+                    tooltip="jq-memory 只负责召回，答案由这里选定的 LLM 依据召回记忆生成；评测时固定它才能隔离框架与模型能力"
+                  >
+                    <Select
+                      placeholder="选择已配置的LLM模型"
+                      options={llmModels.map(m => ({
+                        value: m.id,
+                        label: `${m.name} (${m.provider || 'openai'} - ${m.model_name || m.name})`,
+                        disabled: !m.has_api_key
+                      }))}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    name="scope"
+                    label="默认 Scope"
+                    tooltip="未在数据集/题目 metadata 中指定 memory_scope 时使用的写入与召回范围，如 project:locomo"
+                  >
+                    <Input placeholder="project:jq-memory" />
+                  </Form.Item>
+                  <Form.Item name="top_k" label="召回 Top-K" tooltip="单次 /v1/recall 最多返回的条目数，默认 12">
+                    <Input type="number" placeholder="12" min={1} max={100} />
+                  </Form.Item>
+                  <Form.Item name="budget_tokens" label="注入预算（tokens）" tooltip="召回块注入答题 LLM 的 token 上限，默认 1600">
+                    <Input type="number" placeholder="1600" min={100} />
+                  </Form.Item>
+                  <Form.Item name="temperature" label="Temperature" tooltip="答题 LLM 温度；记忆评测建议 0">
+                    <Input type="number" placeholder="0" min={0} max={2} step={0.1} />
+                  </Form.Item>
+                  <Form.Item name="max_tokens" label="Max Tokens" tooltip="答题 LLM 单次生成上限，默认 1024">
+                    <Input type="number" placeholder="1024" min={1} />
+                  </Form.Item>
+                </>
               )}
 
               <Form.Item

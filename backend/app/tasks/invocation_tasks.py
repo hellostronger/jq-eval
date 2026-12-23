@@ -1,7 +1,9 @@
 # RAG系统调用相关异步任务
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from datetime import datetime
 import asyncio
+import hashlib
+import json
 import logging
 import time
 from uuid import UUID
@@ -16,6 +18,10 @@ from app.models.dataset import Dataset, QARecord
 from app.models.rag_system import RAGSystem
 from app.models.model import Model
 from app.services.adapters import AdapterFactory
+from app.services.adapters.jq_memory_adapter import (
+    ingest_memory_seed,
+    prepare_jq_memory_config,
+)
 from app.services.diagnostics.trace import compact_trace
 from app.services.dataset.qa_scope import apply_scope, count_in_scope
 from sqlalchemy import select
@@ -209,6 +215,150 @@ async def _prepare_direct_llm_config(connection_config: Dict[str, Any], db) -> D
         return connection_config
 
 
+async def _prepare_jq_memory_config(connection_config: Dict[str, Any], db) -> Dict[str, Any]:
+    """为 jq_memory 类型解析答题 LLM 配置（模型 Key 存在 Model 表，不进 connection_config）"""
+    return await prepare_jq_memory_config(connection_config, db)
+
+
+def _qa_meta_of(qa: Any) -> Dict[str, Any]:
+    """取 QA 元数据：兼容 ORM 对象与 dict（主流程/重试两条路径）"""
+    if isinstance(qa, dict):
+        return qa.get("meta") or qa.get("qa_metadata") or {}
+    return getattr(qa, "qa_metadata", None) or {}
+
+
+def _meta_lookup(meta: Dict[str, Any], key: str) -> Any:
+    if meta.get(key) is not None:
+        return meta.get(key)
+    extra = meta.get("extra")
+    if isinstance(extra, dict):
+        return extra.get(key)
+    return None
+
+
+def _split_seed(seed: Any) -> tuple:
+    """memory_seed 支持 [items] 或 {scope, items}"""
+    if isinstance(seed, list):
+        return None, seed
+    if isinstance(seed, dict):
+        items = seed.get("items") or seed.get("facts") or []
+        return seed.get("scope"), items if isinstance(items, list) else []
+    return None, []
+
+
+async def _ensure_memory_ingested(
+    config: Dict[str, Any],
+    dataset: Dataset,
+    qa_list: List[Dict[str, Any]],
+    db,
+    rag_system_id: UUID,
+) -> Optional[str]:
+    """批次开始前把记忆种子灌入 jq-memory，返回该数据集查询时默认使用的作用域。
+
+    幂等：按种子内容 hash 记录在 dataset_metadata / qa_metadata 里，批次重试、
+    Celery 重投、换指标重跑都不会重复写入；种子变了才会重新灌。
+    """
+    ingest_switch = config.get("ingest", True)
+    if ingest_switch is False or (
+        isinstance(ingest_switch, dict) and ingest_switch.get("enabled") is False
+    ):
+        return config.get("scope")
+
+    system_key = str(rag_system_id)
+    default_scope = config.get("scope")
+
+    def seed_hash(scope: Optional[str], items: List[Any]) -> str:
+        raw = json.dumps({"scope": scope, "items": items}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    dataset_meta = dict(dataset.dataset_metadata or {})
+    dataset_scope = dataset_meta.get("memory_scope")
+    dataset_seed = dataset_meta.get("memory_seed")
+    if dataset_seed:
+        seed_scope, items = _split_seed(dataset_seed)
+        scope = seed_scope or dataset_scope or default_scope
+        if not scope:
+            raise ValueError("数据集 memory_seed 缺少 scope，且连接配置未设置默认 scope")
+        dataset_scope = scope
+        markers = dict(dataset_meta.get("memory_seed_ingested") or {})
+        digest = seed_hash(scope, items)
+        marker = markers.get(system_key)
+        if not (isinstance(marker, dict) and marker.get("hash") == digest):
+            result = await ingest_memory_seed(config, items, scope=scope)
+            if result["failed"]:
+                raise ValueError(
+                    f"数据集记忆种子灌入失败（{result['failed']}/{len(items)}）: "
+                    + "; ".join(result["errors"][:3])
+                )
+            markers[system_key] = {
+                "hash": digest,
+                "count": result["written"],
+                "at": datetime.utcnow().isoformat(),
+            }
+            dataset_meta["memory_seed_ingested"] = markers
+            dataset.dataset_metadata = dataset_meta
+            await db.commit()
+            logger.info(
+                f"[jq_memory] 数据集 {dataset.id} 记忆种子已灌入 scope={scope} count={result['written']}"
+            )
+
+    # 题目级种子：如 LongMemEval 每题独立 haystack，scope 默认按题隔离
+    for qa in qa_list:
+        meta = dict(_qa_meta_of(qa))
+        seed = _meta_lookup(meta, "memory_seed")
+        if not seed:
+            continue
+        seed_scope, items = _split_seed(seed)
+        scope = (
+            _meta_lookup(meta, "memory_scope")
+            or seed_scope
+            or dataset_scope
+            or default_scope
+        )
+        if not scope:
+            raise ValueError(f"QA {qa.get('id') if isinstance(qa, dict) else qa.id} 的 memory_seed 缺少 scope")
+        markers = dict(meta.get("memory_seed_ingested") or {})
+        digest = seed_hash(scope, items)
+        marker = markers.get(system_key)
+        if isinstance(marker, dict) and marker.get("hash") == digest:
+            continue
+        result = await ingest_memory_seed(config, items, scope=scope)
+        if result["failed"]:
+            raise ValueError(
+                f"题目级记忆种子灌入失败（{result['failed']}/{len(items)}）: "
+                + "; ".join(result["errors"][:3])
+            )
+        markers[system_key] = {
+            "hash": digest,
+            "count": result["written"],
+            "at": datetime.utcnow().isoformat(),
+        }
+        meta["memory_seed_ingested"] = markers
+        if isinstance(qa, dict):
+            qa["meta"] = meta
+            qa_id = qa.get("id")
+        else:
+            qa.qa_metadata = meta
+            qa_id = qa.id
+        row = await db.get(QARecord, qa_id) if qa_id else None
+        if row is not None:
+            row.qa_metadata = meta
+            await db.commit()
+
+    return dataset_scope or default_scope
+
+
+def _memory_query_kwargs(meta: Dict[str, Any], dataset_scope: Optional[str]) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {}
+    scope = _meta_lookup(meta, "memory_scope") or dataset_scope
+    if scope:
+        kwargs["scope"] = scope
+    conversation_id = _meta_lookup(meta, "conversation_id")
+    if conversation_id:
+        kwargs["conversation_id"] = str(conversation_id)
+    return kwargs
+
+
 @celery_app.task(bind=True, name="invocation_task",
                  soft_time_limit=110 * 60, time_limit=115 * 60)
 def invocation_task(self, batch_id: str) -> Dict[str, Any]:
@@ -256,6 +406,8 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
         config = rag_system.connection_config
         if rag_system.system_type == "direct_llm":
             config = await _prepare_direct_llm_config(config, db)
+        elif rag_system.system_type == "jq_memory":
+            config = await _prepare_jq_memory_config(config, db)
         adapter = AdapterFactory.create(
             rag_system.system_type,
             config
@@ -269,6 +421,14 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
         qa_ids = {r.qa_record_id for r in retry_results}
         qa_result = await db.execute(select(QARecord).where(QARecord.id.in_(qa_ids)))
         qa_map = {qa.id: qa for qa in qa_result.scalars().all()}
+
+        memory_dataset_scope = None
+        if rag_system.system_type == "jq_memory":
+            dataset = await db.get(Dataset, batch.dataset_id)
+            if dataset is not None:
+                memory_dataset_scope = await _ensure_memory_ingested(
+                    config, dataset, list(qa_map.values()), db, rag_system.id
+                )
 
         success_count = 0
         fail_count = 0
@@ -303,7 +463,12 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
                     # idle-in-transaction 的连接掐了，commit 时报 ConnectionDoesNotExist，
                     # 删除和新增一起回滚——几分钟的真实调用成果原地丢失。
                     start_time = time.time()
-                    response = await adapter.query(qa_record.question)
+                    retry_kwargs = (
+                        _memory_query_kwargs(qa_record.qa_metadata or {}, memory_dataset_scope)
+                        if rag_system.system_type == "jq_memory"
+                        else {}
+                    )
+                    response = await adapter.query(qa_record.question, **retry_kwargs)
                     latency = time.time() - start_time
 
                     # 从 RAGResponse 对象获取数据
@@ -416,13 +581,16 @@ async def _run_invocation(task, batch_id: UUID) -> Dict[str, Any]:
             # 取样范围（qa_limit/qa_offset）决定这次真跑多少条
             qa_result = await db.execute(
                 apply_scope(
-                    select(QARecord.id, QARecord.question)
+                    select(QARecord.id, QARecord.question, QARecord.qa_metadata)
                     .where(QARecord.dataset_id == dataset.id)
                     .order_by(QARecord.created_at),
                     batch,
                 )
             )
-            qa_list = [{"id": r.id, "question": r.question} for r in qa_result.all()]
+            qa_list = [
+                {"id": r.id, "question": r.question, "meta": r.qa_metadata or {}}
+                for r in qa_result.all()
+            ]
             batch.total_count = len(qa_list)
             await db.commit()
 
@@ -430,6 +598,13 @@ async def _run_invocation(task, batch_id: UUID) -> Dict[str, Any]:
             config = rag_system.connection_config
             if rag_system.system_type == "direct_llm":
                 config = await _prepare_direct_llm_config(config, db)
+            elif rag_system.system_type == "jq_memory":
+                config = await _prepare_jq_memory_config(config, db)
+            memory_dataset_scope = None
+            if rag_system.system_type == "jq_memory":
+                memory_dataset_scope = await _ensure_memory_ingested(
+                    config, dataset, qa_list, db, rag_system.id
+                )
             adapter = AdapterFactory.create(
                 rag_system.system_type,
                 config
@@ -446,7 +621,12 @@ async def _run_invocation(task, batch_id: UUID) -> Dict[str, Any]:
                 try:
                     start_time = time.time()
                     # 调用RAG系统
-                    response = await adapter.query(qa["question"])
+                    query_kwargs = (
+                        _memory_query_kwargs(qa.get("meta") or {}, memory_dataset_scope)
+                        if rag_system.system_type == "jq_memory"
+                        else {}
+                    )
+                    response = await adapter.query(qa["question"], **query_kwargs)
                     latency = time.time() - start_time
 
                     # 从 RAGResponse 对象获取数据

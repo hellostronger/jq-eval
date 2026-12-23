@@ -7,6 +7,7 @@ from .ragas_metrics import RAGAS_METRICS
 from .evalscope_metrics import EVALSCOPE_METRICS
 from .retrieval_metrics import RETRIEVAL_METRICS
 from .benchmark_metrics import BENCHMARK_METRICS
+from .memory_metrics import MEMORY_METRICS
 from app.core.exceptions import format_error
 
 
@@ -16,6 +17,7 @@ METRIC_REGISTRY.update(RAGAS_METRICS)
 METRIC_REGISTRY.update(EVALSCOPE_METRICS)
 METRIC_REGISTRY.update(RETRIEVAL_METRICS)
 METRIC_REGISTRY.update(BENCHMARK_METRICS)
+METRIC_REGISTRY.update(MEMORY_METRICS)
 
 
 class MetricEngine:

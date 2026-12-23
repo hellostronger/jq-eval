@@ -550,6 +550,62 @@ async def backfill_qa_targets(
     }
 
 
+@router.post("/{dataset_id}/memory-seed")
+async def set_dataset_memory_seed(
+    dataset_id: UUID,
+    payload: Dict[str, Any],
+    db: AsyncSession = Depends(get_db),
+):
+    """保存数据集级记忆种子（供 jq_memory 适配器在调用批次开始前灌入记忆）。
+
+    body: {"scope": "project:locomo-conv-0", "items": [{"content": "...", "source_event": "D1:1", ...}]}
+    同一份种子被数据集下所有题目共享（如 LoCoMo 的一段对话）。
+    """
+    dataset = await get_or_404(db, Dataset, dataset_id, "数据集不存在")
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="items 必须是非空数组")
+    scope = payload.get("scope") or payload.get("memory_scope")
+    meta = dict(dataset.dataset_metadata or {})
+    meta["memory_seed"] = {"scope": scope, "items": items} if scope else items
+    if scope:
+        meta["memory_scope"] = scope
+    # 种子变了：清掉已灌入标记，下次批次会重新写入
+    meta.pop("memory_seed_ingested", None)
+    dataset.dataset_metadata = meta
+    await db.commit()
+    return {
+        "dataset_id": str(dataset_id),
+        "scope": scope,
+        "count": len(items),
+        "message": "记忆种子已保存",
+    }
+
+
+@router.get("/{dataset_id}/memory-seed")
+async def get_dataset_memory_seed(
+    dataset_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """查看数据集级记忆种子摘要（不返回完整 items，避免响应过大）"""
+    dataset = await get_or_404(db, Dataset, dataset_id, "数据集不存在")
+    meta = dataset.dataset_metadata or {}
+    seed = meta.get("memory_seed")
+    items: List[Any] = []
+    scope = meta.get("memory_scope")
+    if isinstance(seed, list):
+        items = seed
+    elif isinstance(seed, dict):
+        items = seed.get("items") or []
+        scope = seed.get("scope") or scope
+    return {
+        "dataset_id": str(dataset_id),
+        "scope": scope,
+        "count": len(items),
+        "ingested": meta.get("memory_seed_ingested") or {},
+    }
+
+
 @router.post("/{dataset_id}/import")
 async def import_data(
     dataset_id: UUID,
@@ -638,6 +694,8 @@ async def import_data(
         "difficulty", "level",
         "target_chunk_ids", "gold_chunk_ids", "positive_chunk_ids", "positive_ids",
         "metadata", "qa_metadata",
+        # 记忆评测（jq-memory）：每题可带独立 scope 与记忆种子（如 LongMemEval 的 haystack）
+        "memory_seed", "memory_scope",
     }
 
     def _first(record: dict, *keys):
@@ -692,6 +750,11 @@ async def import_data(
         extras = {k: v for k, v in record.items() if k not in KNOWN_KEYS}
 
         qa_metadata = dict(metadata or {})
+        # 记忆评测：memory_seed / memory_scope 是题级一等字段，必须进 qa_metadata，
+        # 否则 KNOWN_KEYS 把它们挡在 extras 外，导入后种子直接丢失
+        for mem_key in ("memory_seed", "memory_scope"):
+            if record.get(mem_key) not in (None, "", []):
+                qa_metadata[mem_key] = record[mem_key]
         if extras:
             qa_metadata["extra"] = extras
 

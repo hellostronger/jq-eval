@@ -89,6 +89,7 @@ class QueryRequest(BaseModel):
     question: str
     conversation_id: Optional[str] = None
     contexts: Optional[List[str]] = None
+    scope: Optional[str] = None  # jq_memory：单题调试时指定记忆作用域
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -482,16 +483,23 @@ async def query_rag_system(
         config = rag_system.connection_config
         if rag_system.system_type == "direct_llm":
             config = await _prepare_direct_llm_config(config, db)
+        elif rag_system.system_type == "jq_memory":
+            from ...services.adapters.jq_memory_adapter import prepare_jq_memory_config
+
+            config = await prepare_jq_memory_config(config, db)
 
         adapter = AdapterFactory.create(
             rag_system.system_type,
             config
         )
-        response = await adapter.query(
-            question=data.question,
-            conversation_id=data.conversation_id,
-            contexts=data.contexts
-        )
+        query_kwargs: Dict[str, Any] = {
+            "question": data.question,
+            "conversation_id": data.conversation_id,
+            "contexts": data.contexts,
+        }
+        if rag_system.system_type == "jq_memory" and data.scope:
+            query_kwargs["scope"] = data.scope
+        response = await adapter.query(**query_kwargs)
         return {
             "answer": response.answer,
             "contexts": response.contexts,
@@ -528,6 +536,10 @@ async def health_check(
         config = rag_system.connection_config
         if rag_system.system_type == "direct_llm":
             config = await _prepare_direct_llm_config(config, db)
+        elif rag_system.system_type == "jq_memory":
+            from ...services.adapters.jq_memory_adapter import prepare_jq_memory_config
+
+            config = await prepare_jq_memory_config(config, db)
 
         adapter = AdapterFactory.create(
             rag_system.system_type,
