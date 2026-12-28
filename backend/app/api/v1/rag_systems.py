@@ -487,6 +487,10 @@ async def query_rag_system(
             from ...services.adapters.jq_memory_adapter import prepare_jq_memory_config
 
             config = await prepare_jq_memory_config(config, db)
+        elif rag_system.system_type == "openmem":
+            from ...services.adapters.openmem_adapter import prepare_openmem_config
+
+            config = await prepare_openmem_config(config, db)
 
         adapter = AdapterFactory.create(
             rag_system.system_type,
@@ -497,7 +501,7 @@ async def query_rag_system(
             "conversation_id": data.conversation_id,
             "contexts": data.contexts,
         }
-        if rag_system.system_type == "jq_memory" and data.scope:
+        if rag_system.system_type in ("jq_memory", "openmem") and data.scope:
             query_kwargs["scope"] = data.scope
         response = await adapter.query(**query_kwargs)
         return {

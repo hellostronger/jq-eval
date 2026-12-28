@@ -13,6 +13,8 @@ ADAPTER_REGISTRY: Dict[str, str] = {
     "custom": "app.services.adapters.custom_adapter.CustomAdapter",
     "direct_llm": "app.services.adapters.direct_llm_adapter.DirectLLMAdapter",
     "jq_memory": "app.services.adapters.jq_memory_adapter.JqMemoryAdapter",
+    # 开源记忆框架（mem0 / mem0-hybrid / langmem / 词面基线），经桥接服务接入
+    "openmem": "app.services.adapters.openmem_adapter.OpenMemAdapter",
     # 大厂 / 通用 profile：入库与评测共用 api_ingest 的 profile 配置
     "baidu_qianfan": "app.services.adapters.profile_adapter.BaiduQianfanAdapter",
     "aliyun_bailian": "app.services.adapters.profile_adapter.AliyunBailianAdapter",

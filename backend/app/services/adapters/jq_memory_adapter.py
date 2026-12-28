@@ -11,6 +11,7 @@
 #     与数据集的 target_chunk_ids（如 LoCoMo 的 dia_id、LongMemEval 的 session#turn）对齐
 #   - contexts 是召回条目的正文，供 Ragas 等上下文类指标使用
 #   - trace 带 decision_trace / scores / used_tokens，供 jq-eval 的通道级归因使用
+import asyncio
 import time
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -34,6 +35,14 @@ def _normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
     cfg["scope"] = cfg.get("scope") or "project:jq-memory"
     cfg["top_k"] = int(cfg.get("top_k") or 12)
     cfg["budget_tokens"] = int(cfg.get("budget_tokens") or 1600)
+    # 记忆块样式：对照评测统一用 lean。full 会把 scope/密级/置信度 这些
+    # jq-memory 独有的元数据塞进块里，其它记忆框架没有这些字段，
+    # 不统一就是给 jq-memory 多喂信息。
+    cfg["block_style"] = str(cfg.get("block_style") or "full")
+    # 闭卷兜底：记忆里没有相关内容时仍然让 reader 作答（而不是直接返回
+    # "No information available."）。闭卷型基准（如 JQ-Eval 自研基准）测的
+    # 就是这个：无召回时 reader 会不会凭自身知识答对、会不会乱答。
+    cfg["closed_book_fallback"] = bool(cfg.get("closed_book_fallback"))
     return cfg
 
 
@@ -132,6 +141,11 @@ async def ingest_memory_seed(
                 errors.append(f"item[{idx}] 缺少 content")
                 continue
             payload: Dict[str, Any] = {
+                # 条目自带 scope 优先（契约：种子可以把个别条目放进另一个作用域）；
+                # 没有才用调用方解析出的 scope。
+                # 注意：种子文件里条目 scope 必须与数据集 scope 一致，否则记忆会写进
+                # 另一个作用域而幂等标记仍记在这里——评测编排侧（run_jq_eval_compare.py
+                # 的 --scope 统一改写）负责保证这一点。
                 "scope": item.get("scope") or scope or cfg["scope"],
                 "content": str(item["content"]),
             }
@@ -197,6 +211,7 @@ class JqMemoryAdapter(BaseRAGAdapter):
             "query": question,
             "top_k": self.cfg["top_k"],
             "budget_tokens": self.cfg["budget_tokens"],
+            "block_style": self.cfg["block_style"],
         }
         effective_scope = scope or self.cfg["scope"]
         if effective_scope:
@@ -237,11 +252,19 @@ class JqMemoryAdapter(BaseRAGAdapter):
             else:
                 headers["authorization"] = f"Bearer {settings['api_key']}"
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.llm_timeout, connect=10.0)) as client:
-            resp = await client.post(
-                _chat_url(settings["base_url"], settings["provider"], settings["model"]),
-                json=body,
-                headers=headers,
-            )
+            url = _chat_url(settings["base_url"], settings["provider"], settings["model"])
+            # 网关在 CPU 过载/限流时会短暂返回 429/5xx；记忆评测里重试成本远低于整题作废
+            attempts = int(self.cfg.get("answer_retries") or 8)
+            resp = None
+            for attempt in range(attempts):
+                resp = await client.post(url, json=body, headers=headers)
+                if resp.status_code < 400:
+                    break
+                if resp.status_code in (403, 429, 500, 502, 503, 504) and attempt < attempts - 1:
+                    await asyncio.sleep(min(2 ** attempt, 20))
+                    continue
+                break
+            assert resp is not None
             if resp.status_code >= 400:
                 raise RuntimeError(f"答题 LLM HTTP {resp.status_code}: {resp.text[:200]}")
             data = resp.json()
@@ -249,7 +272,15 @@ class JqMemoryAdapter(BaseRAGAdapter):
         answer = ""
         if choices:
             answer = (choices[0].get("message") or {}).get("content") or ""
-        return {"answer": answer.strip(), "usage": data.get("usage")}
+        # 网关 usage 会带嵌套 details / 浮点 cost，RAGResponse.token_usage 只收 int，
+        # 原样透传会触发 pydantic 校验失败把整题判失败
+        raw_usage = data.get("usage") or {}
+        usage = {
+            key: int(raw_usage[key])
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if isinstance(raw_usage.get(key), (int, float)) and not isinstance(raw_usage.get(key), bool)
+        }
+        return {"answer": answer.strip(), "usage": usage or None}
 
     async def query(
         self,
@@ -282,14 +313,23 @@ class JqMemoryAdapter(BaseRAGAdapter):
             seen = set()
             retrieval_ids = [x for x in retrieval_ids if not (x in seen or seen.add(x))]
 
-            if not entries:
+            answer_error: Optional[str] = None
+            usage = None
+            if not entries and not self.cfg.get("closed_book_fallback"):
                 answer = str(self.cfg.get("empty_answer") or "No information available.")
-                usage = None
             else:
-                block = recall_data.get("block") or "\n".join(f"- {c}" for c in contexts_out)
-                answered = await self._answer(question, block)
-                answer = answered["answer"]
-                usage = answered.get("usage")
+                block = recall_data.get("block") or (
+                    "\n".join(f"- {c}" for c in contexts_out) if entries else ""
+                )
+                try:
+                    answered = await self._answer(question, block)
+                    answer = answered["answer"]
+                    usage = answered.get("usage")
+                except Exception as exc:
+                    # 答题失败仍保留召回结果：检索层指标（hit_rate/mrr/recall）与归因
+                    # 依赖 retrieval_ids，不能因为 reader 一次 5xx 就把整题信息丢光
+                    answer = ""
+                    answer_error = self.error_message(exc)
 
             trace = {
                 "source": "jq_memory",
@@ -309,7 +349,8 @@ class JqMemoryAdapter(BaseRAGAdapter):
                 trace=trace,
                 response_time=time.time() - start_time,
                 token_usage=usage,
-                success=True,
+                success=answer_error is None,
+                error=answer_error,
             )
         except Exception as exc:
             return RAGResponse(
@@ -333,7 +374,8 @@ class JqMemoryAdapter(BaseRAGAdapter):
     async def health_check(self) -> bool:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"{self.cfg['base_url']}/v1/health")
+                # jq-memory 的 /v1/health 也要 Bearer 鉴权，不带 token 会 401 误判 unhealthy
+                resp = await client.get(f"{self.cfg['base_url']}/v1/health", headers=self._headers())
                 if resp.status_code != 200:
                     return False
                 if self.cfg["token"]:

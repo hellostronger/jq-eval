@@ -22,6 +22,10 @@ from app.services.adapters.jq_memory_adapter import (
     ingest_memory_seed,
     prepare_jq_memory_config,
 )
+from app.services.adapters.openmem_adapter import (
+    ingest_openmem_seed,
+    prepare_openmem_config,
+)
 from app.services.diagnostics.trace import compact_trace
 from app.services.dataset.qa_scope import apply_scope, count_in_scope
 from sqlalchemy import select
@@ -246,25 +250,44 @@ def _split_seed(seed: Any) -> tuple:
     return None, []
 
 
+def _ingest_target_key(config: Dict[str, Any], scope: Optional[str], rag_system_id: UUID) -> str:
+    """记忆种子的写入目标标识：同一底座存储 + 同一 scope 只灌一次。"""
+    base = str(config.get("base_url") or config.get("api_endpoint") or "").rstrip("/")
+    system = str(config.get("system") or "")
+    if base:
+        return f"{base}|{system}|{scope or ''}"
+    return str(rag_system_id)
+
+
 async def _ensure_memory_ingested(
     config: Dict[str, Any],
     dataset: Dataset,
     qa_list: List[Dict[str, Any]],
     db,
     rag_system_id: UUID,
+    ingest_fn=None,
 ) -> Optional[str]:
-    """批次开始前把记忆种子灌入 jq-memory，返回该数据集查询时默认使用的作用域。
+    """批次开始前把记忆种子灌入被测记忆系统，返回该数据集查询时默认使用的作用域。
 
     幂等：按种子内容 hash 记录在 dataset_metadata / qa_metadata 里，批次重试、
     Celery 重投、换指标重跑都不会重复写入；种子变了才会重新灌。
+
+    ingest_fn：实际写入函数。jq-memory 走 HTTP /v1/facts，开源框架走桥接服务
+    /v1/setup；两者都用同一套幂等标记与作用域解析。
     """
+    if ingest_fn is None:
+        ingest_fn = ingest_memory_seed
     ingest_switch = config.get("ingest", True)
     if ingest_switch is False or (
         isinstance(ingest_switch, dict) and ingest_switch.get("enabled") is False
     ):
         return config.get("scope")
 
-    system_key = str(rag_system_id)
+    # 幂等标记必须绑「写入目标」而不是被测系统记录：
+    # 两个 rag_system 可以指向同一个底座存储（同一网关 + 同一 scope），
+    # 按 rag_system_id 打标记会让第二次批次把种子再灌一遍，
+    # 存储里就变成同一批事实的两份拷贝，召回结果成对重复，
+    # 检索指标（hit/mrr/recall）会被悄悄砍掉一半的候选多样性。
     default_scope = config.get("scope")
 
     def seed_hash(scope: Optional[str], items: List[Any]) -> str:
@@ -280,11 +303,12 @@ async def _ensure_memory_ingested(
         if not scope:
             raise ValueError("数据集 memory_seed 缺少 scope，且连接配置未设置默认 scope")
         dataset_scope = scope
+        system_key = _ingest_target_key(config, scope, rag_system_id)
         markers = dict(dataset_meta.get("memory_seed_ingested") or {})
         digest = seed_hash(scope, items)
         marker = markers.get(system_key)
         if not (isinstance(marker, dict) and marker.get("hash") == digest):
-            result = await ingest_memory_seed(config, items, scope=scope)
+            result = await ingest_fn(config, items, scope=scope)
             if result["failed"]:
                 raise ValueError(
                     f"数据集记忆种子灌入失败（{result['failed']}/{len(items)}）: "
@@ -317,12 +341,13 @@ async def _ensure_memory_ingested(
         )
         if not scope:
             raise ValueError(f"QA {qa.get('id') if isinstance(qa, dict) else qa.id} 的 memory_seed 缺少 scope")
+        system_key = _ingest_target_key(config, scope, rag_system_id)
         markers = dict(meta.get("memory_seed_ingested") or {})
         digest = seed_hash(scope, items)
         marker = markers.get(system_key)
         if isinstance(marker, dict) and marker.get("hash") == digest:
             continue
-        result = await ingest_memory_seed(config, items, scope=scope)
+        result = await ingest_fn(config, items, scope=scope)
         if result["failed"]:
             raise ValueError(
                 f"题目级记忆种子灌入失败（{result['failed']}/{len(items)}）: "
@@ -408,6 +433,8 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
             config = await _prepare_direct_llm_config(config, db)
         elif rag_system.system_type == "jq_memory":
             config = await _prepare_jq_memory_config(config, db)
+        elif rag_system.system_type == "openmem":
+            config = await prepare_openmem_config(config, db)
         adapter = AdapterFactory.create(
             rag_system.system_type,
             config
@@ -423,11 +450,20 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
         qa_map = {qa.id: qa for qa in qa_result.scalars().all()}
 
         memory_dataset_scope = None
-        if rag_system.system_type == "jq_memory":
+        if rag_system.system_type in ("jq_memory", "openmem"):
             dataset = await db.get(Dataset, batch.dataset_id)
             if dataset is not None:
                 memory_dataset_scope = await _ensure_memory_ingested(
-                    config, dataset, list(qa_map.values()), db, rag_system.id
+                    config,
+                    dataset,
+                    list(qa_map.values()),
+                    db,
+                    rag_system.id,
+                    ingest_fn=(
+                        ingest_openmem_seed
+                        if rag_system.system_type == "openmem"
+                        else ingest_memory_seed
+                    ),
                 )
 
         success_count = 0
@@ -465,7 +501,7 @@ async def _run_retry(task, batch_id: UUID, result_ids: List[UUID]) -> Dict[str, 
                     start_time = time.time()
                     retry_kwargs = (
                         _memory_query_kwargs(qa_record.qa_metadata or {}, memory_dataset_scope)
-                        if rag_system.system_type == "jq_memory"
+                        if rag_system.system_type in ("jq_memory", "openmem")
                         else {}
                     )
                     response = await adapter.query(qa_record.question, **retry_kwargs)
@@ -600,10 +636,21 @@ async def _run_invocation(task, batch_id: UUID) -> Dict[str, Any]:
                 config = await _prepare_direct_llm_config(config, db)
             elif rag_system.system_type == "jq_memory":
                 config = await _prepare_jq_memory_config(config, db)
+            elif rag_system.system_type == "openmem":
+                config = await prepare_openmem_config(config, db)
             memory_dataset_scope = None
-            if rag_system.system_type == "jq_memory":
+            if rag_system.system_type in ("jq_memory", "openmem"):
                 memory_dataset_scope = await _ensure_memory_ingested(
-                    config, dataset, qa_list, db, rag_system.id
+                    config,
+                    dataset,
+                    qa_list,
+                    db,
+                    rag_system.id,
+                    ingest_fn=(
+                        ingest_openmem_seed
+                        if rag_system.system_type == "openmem"
+                        else ingest_memory_seed
+                    ),
                 )
             adapter = AdapterFactory.create(
                 rag_system.system_type,
@@ -623,7 +670,7 @@ async def _run_invocation(task, batch_id: UUID) -> Dict[str, Any]:
                     # 调用RAG系统
                     query_kwargs = (
                         _memory_query_kwargs(qa.get("meta") or {}, memory_dataset_scope)
-                        if rag_system.system_type == "jq_memory"
+                        if rag_system.system_type in ("jq_memory", "openmem")
                         else {}
                     )
                     response = await adapter.query(qa["question"], **query_kwargs)

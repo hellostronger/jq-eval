@@ -3,10 +3,12 @@
 # - locomo_f1：LoCoMo 原版 token F1（小写、去标点、去冠词后按词算 P/R/F1）
 # - memory_judge：LongMemEval 风格的 LLM yes/no judge（回答是否包含正确答案）
 #   prompt 取自 LongMemEval 官方 evaluate_qa.py 的通用模板，可通过 params.template 覆盖
+import asyncio
 import re
 import string
 from typing import Any, Dict, List, Optional
 
+from ...core.exceptions import format_error
 from .base import BaseMetric, MetricResult
 
 
@@ -148,13 +150,29 @@ class MemoryJudgeCorrect(BaseMetric):
             response=answer or "",
         )
         try:
-            if hasattr(self.llm, "ainvoke"):
-                result = await self.llm.ainvoke(prompt)
-                raw = _content_to_text(getattr(result, "content", result))
-            elif hasattr(self.llm, "apredict"):
-                raw = _content_to_text(await self.llm.apredict(prompt))
-            else:
-                raw = _content_to_text(await self.llm(prompt))
+            raw = ""
+            # 网关限流/过载时 judge 调用会 429/403/5xx；逐题重试比整条样本记 0 分可靠
+            attempts = int(self.params.get("judge_retries") or 5)
+            for attempt in range(attempts):
+                try:
+                    if hasattr(self.llm, "ainvoke"):
+                        result = await self.llm.ainvoke(prompt)
+                        raw = _content_to_text(getattr(result, "content", result))
+                    elif hasattr(self.llm, "apredict"):
+                        raw = _content_to_text(await self.llm.apredict(prompt))
+                    else:
+                        raw = _content_to_text(await self.llm(prompt))
+                    break
+                except Exception as exc:
+                    text = format_error(exc)
+                    retryable = any(
+                        marker in text
+                        for marker in ("429", "403", "500", "502", "503", "504", "overloaded", "Rate limit", "rate limit")
+                    )
+                    if retryable and attempt < attempts - 1:
+                        await asyncio.sleep(min(2 ** attempt, 20))
+                        continue
+                    raise
         except Exception as exc:
             return MetricResult(score=0.0, error=f"Judge 调用失败: {exc}")
 

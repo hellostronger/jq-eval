@@ -51,7 +51,10 @@ class EvaluationResponse(BaseModel):
     metrics: List[str]
     batch_size: int
     status: str
-    progress: int
+    # 列本身可空：评估被中断（worker 掉线/任务丢失）时 progress 还是 NULL，
+    # 声明成 int 会让整个 /evaluations 列表响应校验失败（500），
+    # 一条脏数据就把所有评估都读不出来。
+    progress: Optional[int] = 0
     # 失败原因：/status 一直有返回，但详情响应里没有，
     # 导致评估详情页对 failed 任务什么也显示不出来
     error: Optional[str] = None

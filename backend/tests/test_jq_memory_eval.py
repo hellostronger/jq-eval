@@ -442,3 +442,119 @@ async def test_dataset_memory_seed_endpoint_roundtrip(client, db_session, sample
     assert data["scope"] == "project:locomo-conv-26"
     assert data["count"] == 1
     assert data["ingested"] == {}
+
+
+@pytest.mark.asyncio
+async def test_adapter_health_check_sends_bearer_token(monkeypatch):
+    """/v1/health 在 jq-memory 侧也鉴权：健康检查必须带 Bearer，否则误判 unhealthy"""
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.headers.get("authorization")
+        if request.url.path == "/v1/health":
+            if request.headers.get("authorization") != "Bearer tok_bench":
+                return httpx.Response(401, json={"error": "unauthenticated"})
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/whoami":
+            return httpx.Response(200, json={"principal": "service:bench"})
+        return httpx.Response(404)
+
+    _install_mock_httpx(monkeypatch, handler)
+    adapter = JqMemoryAdapter({"base_url": "http://jq-memory.local", "token": "tok_bench"})
+    assert await adapter.health_check() is True
+    assert seen["/v1/health"] == "Bearer tok_bench"
+    assert seen["/v1/whoami"] == "Bearer tok_bench"
+
+
+@pytest.mark.asyncio
+async def test_adapter_retries_transient_llm_errors_and_keeps_retrieval_on_failure(monkeypatch):
+    """reader 503 应重试；重试仍失败时保留 retrieval_ids/contexts 供检索指标与归因"""
+    state = {"mode": "flaky", "attempts": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/recall":
+            return httpx.Response(200, json=_recall_payload())
+        if request.url.path.endswith("/chat/completions"):
+            state["attempts"] += 1
+            if state["mode"] == "always_503":
+                return httpx.Response(503, json={"error": {"message": "overloaded"}})
+            if state["attempts"] == 1:
+                return httpx.Response(503, json={"error": {"message": "system_cpu_overloaded"}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "CSV"}}]})
+        return httpx.Response(404)
+
+    _install_mock_httpx(monkeypatch, handler)
+    adapter = JqMemoryAdapter({
+        "base_url": "http://jq-memory.local",
+        "token": "t",
+        "answer_retries": 3,
+        "answerer": {"base_url": "http://llm.local/v1", "api_key": "k", "model": "m"},
+    })
+    resp = await adapter.query("导出格式是什么")
+    assert resp.success is True and resp.answer == "CSV"
+    assert state["attempts"] == 2
+
+    # 全部重试都失败：success=False，但召回结果不丢
+    state["mode"] = "always_503"
+    adapter2 = JqMemoryAdapter({
+        "base_url": "http://jq-memory.local",
+        "token": "t",
+        "answer_retries": 2,
+        "answerer": {"base_url": "http://llm.local/v1", "api_key": "k", "model": "m"},
+    })
+    failed = await adapter2.query("导出格式是什么")
+    assert failed.success is False
+    assert "503" in (failed.error or "")
+    assert failed.retrieval_ids == ["D1:3"]
+    assert failed.contexts == ["项目导出格式统一使用 CSV 文件"]
+
+
+@pytest.mark.asyncio
+async def test_adapter_normalizes_rich_usage_payload(monkeypatch):
+    """网关 usage 带嵌套 details/浮点 cost 时只保留整型 token 数，不能触发 RAGResponse 校验失败"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/recall":
+            return httpx.Response(200, json=_recall_payload())
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "CSV"}}],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 2,
+                    "total_tokens": 52,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "cost": 0.000123,
+                    "cost_details": {"upstream": 0.0001},
+                },
+            })
+        return httpx.Response(404)
+
+    _install_mock_httpx(monkeypatch, handler)
+    adapter = JqMemoryAdapter({
+        "base_url": "http://jq-memory.local",
+        "token": "t",
+        "answerer": {"base_url": "http://llm.local/v1", "api_key": "k", "model": "m"},
+    })
+    resp = await adapter.query("导出格式是什么")
+    assert resp.success is True
+    assert resp.answer == "CSV"
+    assert resp.token_usage == {"prompt_tokens": 50, "completion_tokens": 2, "total_tokens": 52}
+
+
+@pytest.mark.asyncio
+async def test_memory_judge_retries_transient_errors():
+    """judge 遇 429/503 应重试，而不是把样本直接记 0 分"""
+    calls = {"n": 0}
+
+    class FlakyLLM:
+        async def ainvoke(self, prompt):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("Error code: 429 - Rate limit exceeded")
+            return type("Msg", (), {"content": "Yes."})()
+
+    judge = MemoryJudgeCorrect(llm=FlakyLLM(), params={"judge_retries": 3})
+    result = await judge.compute(question="q", answer="CSV", ground_truth="CSV")
+    assert result.score == 1.0
+    assert calls["n"] == 2
