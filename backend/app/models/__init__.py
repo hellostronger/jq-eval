@@ -27,6 +27,7 @@ from .training_data_eval import (
 from .training_data_profile import TrainingDataProfile, TrainingDataRecord
 from .eval_set_profile import EvalSetProfile, EvalSetRecord
 from .multimodal import MMDataset, MMSample, MMEvalRun, MMEvalQueryResult
+from .agent_eval import AgentTask, AgentEvalRun, AgentTrajectory, AgentStep
 from .vibe_agent import (
     VibeAgentSession,
     VibeAgentWorkflow,
@@ -92,4 +93,8 @@ __all__ = [
     "VibeAgentExecution",
     "VibeAgentNodeConfig",
     "VibeAgentSessionMessage",
+    "AgentTask",
+    "AgentEvalRun",
+    "AgentTrajectory",
+    "AgentStep",
 ]

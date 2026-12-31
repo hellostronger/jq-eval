@@ -72,16 +72,44 @@ def test_celery_urls_single_source_and_db_split():
 
 
 def test_env_example_celery_db_numbers_in_sync():
-    """模板与代码默认值只比对 Redis DB 编号（主机/密码允许因部署环境不同而覆盖）"""
+    """模板不再硬编码 broker/result 地址——它们由 config.py 按 REDIS_* + 固定 DB 号推导。
+
+    历史坑：这两个地址曾以 @property 实现，而 pydantic-settings 只认声明过的字段，
+    @property 会被 extra=ignore 丢弃，于是 .env / compose 里写的 CELERY_BROKER_URL
+    全部静默不生效。模板里若再出现 Celery_BROKER_URL= 这样的裸地址，
+    就是在重复制造那个"配了没生效"的坑。
+    """
     pure = Settings(_env_file=None)
     env_example = Path(__file__).resolve().parents[2] / ".env.example"
     text = env_example.read_text(encoding="utf-8")
+
+    # 模板里不得再出现会被静默忽略的裸 Celery 地址
+    assert "CELERY_BROKER_URL=" not in text
+    assert "CELERY_RESULT_BACKEND=" not in text
+
+    # override 变量必须留空：留空即用默认分库地址
     lines = dict(
         line.split("=", 1) for line in text.splitlines()
-        if line.startswith(("CELERY_BROKER_URL=", "CELERY_RESULT_BACKEND="))
+        if line.startswith(("CELERY_BROKER_URL_OVERRIDE=", "CELERY_RESULT_BACKEND_OVERRIDE="))
     )
-    assert urlparse(lines["CELERY_BROKER_URL"]).path == urlparse(pure.CELERY_BROKER_URL).path
-    assert urlparse(lines["CELERY_RESULT_BACKEND"]).path == urlparse(pure.CELERY_RESULT_BACKEND).path
+    assert lines["CELERY_BROKER_URL_OVERRIDE"] == ""
+    assert lines["CELERY_RESULT_BACKEND_OVERRIDE"] == ""
+
+    # 默认必须分库（1/2），且与模板同源
+    assert urlparse(pure.CELERY_BROKER_URL).path == "/1"
+    assert urlparse(pure.CELERY_RESULT_BACKEND).path == "/2"
+
+
+def test_celery_override_env_var_takes_effect():
+    """override 必须是真字段而不是 @property：填了就要生效。
+
+    这是上一条测试守护的行为契约——pydantic-settings 只注入声明过的字段，
+    @property 拿不到环境变量，"配了不生效"永远查不出来。
+    """
+    s = Settings(_env_file=None, CELERY_BROKER_URL_OVERRIDE="redis://h:6379/9")
+    assert s.CELERY_BROKER_URL == "redis://h:6379/9"
+    s2 = Settings(_env_file=None, CELERY_RESULT_BACKEND_OVERRIDE="redis://h:6379/8")
+    assert s2.CELERY_RESULT_BACKEND == "redis://h:6379/8"
 
 
 # ---------- /ready 就绪探针契约 ----------

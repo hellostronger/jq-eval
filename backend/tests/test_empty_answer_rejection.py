@@ -252,7 +252,7 @@ def _keyless_adapter() -> DirectLLMAdapter:
     """模型配置里没填 API Key——线上真实状态（模型「glm-5.3-flash」）"""
     return DirectLLMAdapter({
         "api_key": "",
-        "api_endpoint": "http://101.43.25.101:3000/v1",
+        "api_endpoint": "http://203.0.113.10:3000/v1",
         "model_name": "glm-5.3-flash",
         "provider": "openai",
     })
@@ -272,7 +272,7 @@ async def test_missing_api_key_reports_which_model_to_fix():
     assert resp.answer == ""
     assert "API Key" in resp.error
     assert "glm-5.3-flash" in resp.error, "必须点名是哪个模型"
-    assert "101.43.25.101:3000" in resp.error, "必须给出地址以便定位"
+    assert "203.0.113.10:3000" in resp.error, "必须给出地址以便定位"
     assert "Illegal header value" not in resp.error, "不能把 httpx 天书透出"
 
 

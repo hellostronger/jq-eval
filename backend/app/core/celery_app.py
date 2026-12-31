@@ -102,6 +102,7 @@ celery_app.conf.update(
         "app.tasks.doc_parse_tasks",
         "app.tasks.api_ingest_tasks",
         "app.tasks.mm_embedding_tasks",
+        "app.tasks.agent_eval_tasks",
     ],
 )
 

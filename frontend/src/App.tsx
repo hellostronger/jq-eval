@@ -18,6 +18,7 @@ import {
   MenuOutlined,
   PictureOutlined,
   SettingOutlined,
+  RobotOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
 import Dashboard from './pages/Dashboard'
@@ -49,6 +50,8 @@ const TrainingDataEvals = lazy(() => import('./pages/TrainingDataEvals'))
 const TrainingDataProfiles = lazy(() => import('./pages/TrainingDataProfiles'))
 const Prompts = lazy(() => import('./pages/Prompts'))
 const VibeAgent = lazy(() => import('./pages/VibeAgent'))
+const AgentEvals = lazy(() => import('./pages/AgentEvals'))
+const AgentEvalDetail = lazy(() => import('./pages/AgentEvalDetail'))
 
 const { Sider, Header, Content } = Layout
 const TRAINING_DATA_MENU_KEY = 'training-data-evaluations-menu'
@@ -72,6 +75,7 @@ const PAGE_META: Record<string, { title: string; description: string; section: s
   '/hot-news': { title: '热点新闻', description: '跟踪 AI 与评估生态的最新动态', section: '探索' },
   '/prompts': { title: 'Prompt 管理', description: '维护评估与分析使用的提示词模板', section: '资源管理' },
   '/vibe-agent': { title: 'VibeAgent', description: '通过智能代理辅助完成评估工作', section: '探索' },
+  '/agent-evals': { title: 'Agent 评测', description: '任务级成功率、工具调用正确率、轨迹匹配与失败归因', section: '评测流程' },
 }
 
 SUBMENU_DATA_TYPES.forEach(t => {
@@ -98,6 +102,7 @@ const menuItems: MenuProps['items'] = [
       { key: '/evaluations', icon: <LineChartOutlined />, label: '评估任务' },
       { key: '/mm-embeddings', icon: <PictureOutlined />, label: '多模态嵌入' },
       { key: '/load-tests', icon: <ExperimentOutlined />, label: '性能压测' },
+      { key: '/agent-evals', icon: <RobotOutlined />, label: 'Agent 评测' },
     ],
   },
   {
@@ -293,6 +298,8 @@ const App: React.FC = () => {
                   <Route path="/hot-news" element={<HotNews />} />
                   <Route path="/prompts" element={<Prompts />} />
                   <Route path="/vibe-agent" element={<VibeAgent />} />
+                  <Route path="/agent-evals" element={<AgentEvals />} />
+                  <Route path="/agent-evals/:id" element={<AgentEvalDetail />} />
                 </Routes>
               </Suspense>
             </ErrorBoundary>

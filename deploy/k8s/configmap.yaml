@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jq-eval-config
+data:
+  APP_ENV: "production"
+  APP_DEBUG: "false"
+  # 中间件地址：K8s 内用 Service 名；自建/托管实例改成外部地址即可
+  POSTGRES_HOST: "jqeval-postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "jqeval"
+  POSTGRES_USER: "jqeval"
+  REDIS_HOST: "jqeval-redis"
+  REDIS_PORT: "6379"
+  MINIO_HOST: "jqeval-minio"
+  MINIO_PORT: "9000"
+  MINIO_BUCKET: "jqeval"
+  MINIO_SECURE: "false"
+  MILVUS_HOST: "jqeval-milvus"
+  MILVUS_PORT: "19530"
+  CELERY_BROKER_URL_OVERRIDE: ""
+  CELERY_RESULT_BACKEND_OVERRIDE: ""
+  ALLOWED_ORIGINS: "*"

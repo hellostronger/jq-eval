@@ -1,5 +1,5 @@
 ﻿const fs=require('fs'),http=require('http'),path=require('path')
-const root=path.join(__dirname, 'dist')
+const root='D:/jq-eval/frontend/dist'
 const api='http://127.0.0.1:8000'
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon'}
 http.createServer((req,res)=>{

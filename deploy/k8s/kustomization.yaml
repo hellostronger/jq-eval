@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: jq-eval
+
+commonLabels:
+  app.kubernetes.io/name: jq-eval
+  app.kubernetes.io/part-of: jq-eval
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - secret.example.yaml
+  - backend.yaml
+  - worker.yaml
+  - frontend.yaml
+  - ingress.yaml
+  - hpa.yaml
+
+images:
+  - name: jqeval-backend
+    newTag: latest
+  - name: jqeval-frontend
+    newTag: latest

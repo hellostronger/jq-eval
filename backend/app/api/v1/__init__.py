@@ -1,7 +1,7 @@
 # API v1 Module
 from fastapi import APIRouter
 
-from . import health, models, rag_systems, datasets, evaluations, metrics, tags, data_sources, files, graph, hot_news, invocations, load_tests, open_source_datasets, annotation_corrections, prompts, training_data_evals, training_data_profiles, eval_set_profiles, vibe_agent, model_logs, model_mappings, proxy, doc_parser, mm_embeddings
+from . import health, models, rag_systems, datasets, evaluations, metrics, tags, data_sources, files, graph, hot_news, invocations, load_tests, open_source_datasets, annotation_corrections, prompts, training_data_evals, training_data_profiles, eval_set_profiles, vibe_agent, model_logs, model_mappings, proxy, doc_parser, mm_embeddings, agent_evals
 
 api_router = APIRouter()
 
@@ -31,5 +31,6 @@ api_router.include_router(training_data_profiles.router, prefix="/training-data-
 api_router.include_router(eval_set_profiles.router, prefix="/eval-set-profiles", tags=["Eval Set Profiles"])
 api_router.include_router(mm_embeddings.router, prefix="/mm-embeddings", tags=["Multimodal Embeddings"])
 api_router.include_router(vibe_agent.router, tags=["VibeAgent"])
+api_router.include_router(agent_evals.router, prefix="/agent-evals", tags=["Agent Evals"])
 
 __all__ = ["api_router"]

@@ -1,0 +1,20 @@
+# 本地开发覆盖配置（不提交到仓库）
+# 原因：本机无法拉取 minio/minio:RELEASE.2024-12-18T13-15-44Z（registry 返回 access denied），
+# 改用本地已有的 chainguard 版 MinIO 镜像。该镜像为 distroless，无 curl/bash，
+# 因此原 compose 中的 curl 健康检查需要禁用（改用外部探活）。
+services:
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    # chainguard 镜像默认以非 root 用户运行，新建的数据卷权限不匹配会启动失败
+    user: "0:0"
+    healthcheck:
+      disable: true
+
+  milvus-minio:
+    image: cgr.dev/chainguard/minio:latest
+    user: "0:0"
+    # 原 compose 里 command 前缀了 "minio"（官方镜像 entrypoint 是 /bin/sh 之类），
+    # chainguard 镜像 entrypoint 就是 minio 本身，需去掉这个重复的子命令
+    command: server /minio_data --console-address ":9001"
+    healthcheck:
+      disable: true
