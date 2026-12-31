@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     # API 密钥静态加密主密钥（Fernet）；留空则从 SECRET_KEY 派生。
     # 生产部署务必设置独立值——SECRET_KEY 默认占位符派生的密钥可被任何读源码者重建
     FIELD_ENCRYPTION_KEY: str = ""
+    # 历史主密钥（逗号分隔，urlsafe-base64）：主密钥轮换后旧密文仍需可解。
+    # 解密时按「当前 → 历史」顺序逐把尝试，全部失败才判为不可解。
+    # 轮换步骤：① 旧密钥追加进本项 ② 换上新的 FIELD_ENCRYPTION_KEY
+    #          ③ 跑 scripts/migrate_plaintext_keys.py 把明文行转成新密文
+    FIELD_ENCRYPTION_KEYS: str = ""
     # CORS 允许来源（逗号分隔），"*" 仅用于开发
     ALLOWED_ORIGINS: str = "*"
 
@@ -67,20 +72,26 @@ class Settings(BaseSettings):
 
     # Celery配置（单一事实来源：celery_app 直接引用，勿在别处硬编码拼接 URL）
     # broker 与 result backend 用不同 Redis DB——同库时清理结果键会波及队列消息，
-    # 运维 FLUSHDB 也可能一锅端。
-    # 库号可经 .env 覆盖（CELERY_BROKER_DB/CELERY_RESULT_DB）：多环境共用同一台
-    # Redis 时，若所有 worker 都监听同一 db，任何一台持有旧密钥/旧代码的机器
-    # 都会抢走别的环境派发的任务并在自己环境里执行失败——开发机切独立库即可隔离。
-    CELERY_BROKER_DB: int = 1
-    CELERY_RESULT_DB: int = 2
+    # 运维 FLUSHDB 也可能一锅端
+    #
+    # 历史坑：这两个地址曾写成 @property，而 pydantic-settings 只认声明过的字段，
+    # @property 会按 extra=ignore 丢弃——于是 .env / compose 里写的 CELERY_BROKER_URL
+    # 全部静默不生效（"配了但没生效"最难查）。现在改成显式 override 字段：
+    # 留空即用默认分库地址，填了就一定生效。
+    CELERY_BROKER_URL_OVERRIDE: str = ""
+    CELERY_RESULT_BACKEND_OVERRIDE: str = ""
 
     @property
     def CELERY_BROKER_URL(self) -> str:
-        return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BROKER_DB}"
+        if self.CELERY_BROKER_URL_OVERRIDE:
+            return self.CELERY_BROKER_URL_OVERRIDE
+        return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}/1"
 
     @property
     def CELERY_RESULT_BACKEND(self) -> str:
-        return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_RESULT_DB}"
+        if self.CELERY_RESULT_BACKEND_OVERRIDE:
+            return self.CELERY_RESULT_BACKEND_OVERRIDE
+        return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}/2"
 
     # VibeAgent 配置
     SANDBOX_URL: str = ""  # 沙箱服务地址，空则使用本地子进程

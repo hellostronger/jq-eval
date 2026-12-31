@@ -7,6 +7,14 @@ import httpx
 
 from app.models.model import Model
 
+# 协议 URL / 请求头的单一事实来源（直连适配器也用同一份，避免两边漂移）
+from .endpoints import (
+    anthropic_headers,
+    anthropic_messages_url,
+    openai_chat_url,
+    openai_headers,
+)
+
 from .protocol_converter import (
     InternalRequest,
     InternalResponse,
@@ -40,39 +48,22 @@ CALL_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
 def _openai_chat_url(model: Model) -> str:
     """openai 系出站 URL（azure 走 deployments 路径）"""
-    endpoint = (model.endpoint or "").rstrip("/")
-    provider = model.provider or "openai"
-    model_name = model.model_name or model.name
-
-    if provider == "azure":
-        return f"{endpoint}/deployments/{model_name}/chat/completions?api-version=2024-02-01"
-    return f"{endpoint}/chat/completions"
+    return openai_chat_url(
+        model.endpoint, model.model_name or model.name, model.provider or "openai"
+    )
 
 
 def _openai_headers(model: Model) -> Dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    provider = model.provider or "openai"
-    if provider == "azure":
-        headers["api-key"] = model.api_key_encrypted or ""
-    else:
-        headers["Authorization"] = f"Bearer {model.api_key_encrypted or ''}"
-    return headers
+    return openai_headers(model.api_key_encrypted or "", model.provider or "openai")
 
 
 def _anthropic_messages_url(model: Model) -> str:
     """anthropic 出站 URL（endpoint 已含 /v1 时智能拼接）"""
-    endpoint = (model.endpoint or "").rstrip("/")
-    if endpoint.endswith("/v1"):
-        return f"{endpoint}/messages"
-    return f"{endpoint}/v1/messages"
+    return anthropic_messages_url(model.endpoint)
 
 
 def _anthropic_headers(model: Model) -> Dict[str, str]:
-    return {
-        "Content-Type": "application/json",
-        "x-api-key": model.api_key_encrypted or "",
-        "anthropic-version": "2023-06-01",
-    }
+    return anthropic_headers(model.api_key_encrypted or "")
 
 
 def _resolve_outbound(target: Model, outbound: Optional[str]) -> str:

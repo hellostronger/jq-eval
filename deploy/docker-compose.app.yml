@@ -34,9 +34,14 @@ x-backend-env: &backend-env
   MILVUS_COLLECTION_PREFIX: jqeval
   # 生产密钥用 deploy/.env 覆盖（JQEVAL_SECRET_KEY / JQEVAL_JWT_SECRET_KEY）
   SECRET_KEY: ${JQEVAL_SECRET_KEY:-jqeval-secret-key-change-me}
+  # API 密钥静态加密主密钥（独立生成，不从 SECRET_KEY 派生）
+  FIELD_ENCRYPTION_KEY: ${JQEVAL_FIELD_ENCRYPTION_KEY:-}
+  # 历史主密钥（逗号分隔）：轮换后旧密文仍可解
+  FIELD_ENCRYPTION_KEYS: ${JQEVAL_FIELD_ENCRYPTION_KEYS:-}
   JWT_SECRET_KEY: ${JQEVAL_JWT_SECRET_KEY:-jqeval-jwt-secret-change-me}
-  CELERY_BROKER_URL: redis://:jqeval123@jqeval-redis:6379/0
-  CELERY_RESULT_BACKEND: redis://:jqeval123@jqeval-redis:6379/0
+  # Celery 地址默认由 config.py 按分库推导（1/2 号库）；需要覆盖时用下面两项
+  CELERY_BROKER_URL_OVERRIDE: ${JQEVAL_CELERY_BROKER_URL_OVERRIDE:-}
+  CELERY_RESULT_BACKEND_OVERRIDE: ${JQEVAL_CELERY_RESULT_BACKEND_OVERRIDE:-}
 
 services:
   backend:
@@ -77,8 +82,10 @@ services:
     image: jqeval-frontend:latest
     container_name: jqeval-frontend
     restart: unless-stopped
+    # 只绑回环：管理界面与无鉴权管理 API 不再直接暴露公网，
+    # 外网入口统一走宿主机 nginx（/mm/ 代理路径），改这里即可放开
     ports:
-      - "8380:80"
+      - "127.0.0.1:8380:80"
     depends_on:
       backend:
         condition: service_healthy

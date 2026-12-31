@@ -1,0 +1,35 @@
+# 对外只暴露"带密钥的推理端点"，管理界面留在集群内。
+# 事故复盘的结论之一：管理接口零鉴权 + 公网可达 = 谁都能建映射、读配置。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: jq-eval
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: llm.example.com
+      http:
+        paths:
+          # 推理代理路径（OpenAI / Anthropic 双协议）
+          - path: /mm
+            pathType: Prefix
+            backend:
+              service:
+                name: jqeval-frontend
+                port:
+                  number: 80
+          # 管理界面：默认不对外，需要临时访问时再加一条带 Basic Auth 的规则
+          # - path: /admin
+          #   pathType: Prefix
+          #   backend:
+          #     service:
+          #       name: jqeval-frontend
+          #       port:
+          #         number: 80
+  # tls:
+  #   - hosts: ["llm.example.com"]
+  #     secretName: jq-eval-tls

@@ -1,300 +1,301 @@
-# 智能评估系统 (JQ-Eval)
+# JQ-Eval · RAG / LLM 系统智能评估平台
 
-RAG/LLM系统智能评估平台，支持多系统适配、指标市场、数据同步、根因分析。
+> 面向「大模型应用 / AI Agent / AI Infra」岗位的工程化评估平台。
+> **调用与评估分离**、**指标插件化**、**OpenAI/Anthropic 双协议代理**、**密钥环轮换**、**Agent 轨迹级评测**，
+> 并附带一次真实入侵事件的完整处置记录。
 
-## 快速开始
+## 30 秒自述（面试开场用）
 
-### 1. 启动中间件
+> 我做了一个 RAG/LLM 系统的智能评估平台：把「调模型」和「评模型」拆成两段——
+> 调用结果落库后，换指标可以重评，不必重复烧 Token。平台自带 262 个 API 端点、
+> 56 张业务表、可插拔指标市场，内置 66 题综合基准与 52 题 × 8 类探针的鲁棒性基准。
+> 它同时是一个双协议网关：对外暴露 OpenAI 和 Anthropic 两套协议，内部统一转成内部表示再出站，
+> SSE 流式透传、密钥静态加密、可无感轮换。
+> 平台还带一套 Agent 轨迹级评测：40 条中文任务 + 确定性 mock 工具，逐步记录工具调用，
+> 指标覆盖任务成功率、工具选择 F1、参数断言、轨迹匹配与失败归因，外部轨迹可直接导入。
+> 上线后遇到过一次真实的 Celery broker 注入攻击，我做了完整复盘并把防线写成了 CI 门禁。
 
-```bash
-# 启动所有中间件
-docker-compose up -d
+## 核心数字（均为本仓库实测）
 
-# 查看状态
-docker-compose ps
+| 维度 | 数字 |
+|---|---|
+| 后端 Python | **49,626 行** / 215 个模块 |
+| API | **26 个路由模块 / 262 个端点** |
+| 数据表 | **56 张**业务表 |
+| 前端 | **23 个页面**（React 18 + Vite + TypeScript） |
+| 测试 | **66 个测试文件 / 556 个用例**，SQLite 内存库，CI 全绿 |
+| 内置基准 | 综合问答基准 **66 题**（easy/medium/hard × simple/complex/multi_hop）+ 鲁棒性基准 **52 题 × 8 类探针**（sha256 冻结） |
+| 压测（35 次真实调用） | 并发 20 时 **QPS 5.44 / 成功率 100% / P99 3.54s**，详见 [性能压测报告](docs/性能压测报告.md) |
+| Agent 评测 | 内置中文 Agent 基准 **40 条**（5 域 × 8）+ 15 个确定性 mock 工具；实测成功率 **95.0%**、工具选择 F1 **0.92**、步数效率 **0.83**，详见 [Agent 评测设计与实现](docs/Agent评测设计与实现.md) |
+| 依赖 | FastAPI 0.119 · SQLAlchemy 2.0 · Celery 5.6 · Redis 7.4 · Milvus 2.6 · MinIO 7.2 · LangChain 0.2 · LangGraph |
 
-# 查看日志
-docker-compose logs -f milvus
+## 一、它解决什么问题
 
-# 停止
-docker-compose down
+RAG/LLM 系统的效果评估有三个现实痛点：
+
+1. **调一次模型很贵**——换个指标重跑一遍全量数据，Token 成本直接翻倍。
+2. **指标散落各系统**——检索要看 hit@k / MRR / nDCG，生成要看忠实度 / 答案相关性，
+   RAGAS、EvalScope、自研脚本各写一套口径，结果没法横向比。
+3. **线上问题难归因**——答案不好，到底是召回没命中、通道排序错了，还是模型没答对？
+
+JQ-Eval 的答案是**两段式**：
+
+```
+调用阶段（invocation）           评估阶段（evaluation）
+─────────────────────         ─────────────────────────
+批量调用 RAG/模型     ──►  落库 invocation_results
+产出 answer/contexts/trace        │
+                                   ├─► 换指标重评（不重复调模型）
+                                   └─► 分阶段归因（漏召 / 通道级 hit@k 断点）
 ```
 
-### 2. 验证服务
+## 二、架构
 
-```bash
-# 验证 PostgreSQL
-docker exec -it jqeval-postgres psql -U jqeval -d jqeval -c "SELECT 1"
-
-# 验证 Redis
-docker exec -it jqeval-redis redis-cli -a jqeval123 ping
-
-# 验证 Milvus (等待启动完成，约30秒)
-curl http://localhost:9091/healthz
+```mermaid
+flowchart TB
+    subgraph CLI["接入层"]
+        A1["AI 编程工具 / SDK<br/>Claude Code · Qoder · OpenAI SDK"]
+    end
+    subgraph EDGE["网关层"]
+        N["Nginx :80<br/>/mm → 前端网关"]
+    end
+    subgraph APP["应用层"]
+        F["前端网关<br/>React + Vite · Nginx"]
+        B["FastAPI 后端<br/>26 模块 / 262 端点"]
+        W["Celery Worker<br/>评估 · 解析 · 压测 · 爬取"]
+        P["模型映射代理<br/>OpenAI ⇄ Anthropic"]
+    end
+    subgraph MW["数据层"]
+        PG[("PostgreSQL<br/>56 张业务表")]
+        RD[("Redis<br/>broker · cache")]
+        MV[("Milvus<br/>向量索引")]
+        MN[("MinIO<br/>对象存储")]
+    end
+    subgraph UP["上游模型"]
+        LLM["OpenAI 兼容 / Anthropic<br/>vLLM 私有化 · 公有云 API"]
+    end
+    A1 --> N --> F --> B
+    B --> P --> LLM
+    B --> W
+    B --> PG
+    B --> RD
+    B --> MV
+    B --> MN
 ```
 
-### 3. 配置环境变量
+## 三、七个设计亮点（每个都带取舍）
 
-```bash
-# 复制环境变量模板
-cp .env.example .env
+### 1. 调用与评估分离
+调用结果落库后，评估任务可复用历史调用结果换指标重评，**避免重复调用大模型浪费 Token**。
+代价是结果表会变大，需要按 dataset 做归档。
 
-# 根据需要修改配置
+### 2. 指标插件化
+所有指标实现 `BaseMetric` 并注册 `REGISTRY`，前端「指标市场」动态勾选组合，
+检索指标与生成指标按评估阶段分组。新增一个指标 = 写一个类 + 注册，不改主流程。
+
+### 3. 双协议代理（OpenAI ⇄ Anthropic）
+入站请求统一转成内部表示，出站按目标模型协议再转一次：
+
+```
+客户端(OpenAI 或 Anthropic) → 内部表示 → 上游模型(OpenAI 或 Anthropic)
 ```
 
-## 中间件连接信息
+- SSE 流式透传，事件序列保持上游语义
+- 映射密钥 HMAC 比对鉴权
+- 上游密钥 Fernet 静态加密落库
+- 调用日志记录请求/响应/时延/用量
 
-| 服务 | 地址 | 用户名 | 密码 |
-|-----|------|--------|------|
-| PostgreSQL | localhost:5432 | jqeval | jqeval123 |
-| Redis | localhost:6379 | - | jqeval123 |
-| MinIO API | localhost:9000 | minioadmin | minioadmin123 |
-| MinIO Console | http://localhost:9001 | minioadmin | minioadmin123 |
-| Milvus | localhost:19530 | - | - |
+**协议一致性是我踩过的坑**：出站代理支持 Anthropic，直连适配器却只会拼 OpenAI 的
+`/chat/completions`，于是同一个模型「代理能调、压测调不通」。
+修复方式不是补一个 if，而是把协议差异收敛到 `app/services/llm/endpoints.py`——
+**一份协议实现，两个调用方共用**，并用测试锁死（`tests/test_direct_llm_adapter_protocols.py`）。
 
-## 服务端口说明
+### 4. 密钥环（Keyring）：主密钥轮换不用重录数据
+`FIELD_ENCRYPTION_KEY`（当前主密钥）+ `FIELD_ENCRYPTION_KEYS`（历史主密钥列表）。
+解密逐把尝试，加密永远用当前主密钥。轮换流程变成三步：
+
+```bash
+① 旧密钥追加进 FIELD_ENCRYPTION_KEYS
+② 换上新的 FIELD_ENCRYPTION_KEY
+③ python -m scripts.migrate_plaintext_keys --mode rotate   # 重写为新密文
+```
+
+上线前线上用的是「源码里公开的占位 `SECRET_KEY` 派生的加密密钥」——
+**任何拿到源码的人都能解库里所有上游 API Key**。现已改为独立随机主密钥，
+并把历史明文密钥全部迁成密文（15/15 模型 + 12/12 映射）。
+
+### 5. 内置基准 + 鲁棒性探针
+两套原创中文基准随启动幂等入库：
+- **综合问答基准 66 题**：easy/medium/hard × simple/complex/multi_hop 全组合，考「会不会」
+- **鲁棒性诊断基准 52 题 × 8 类探针**：错误前提 / 应拒答 / 近义干扰 / 单位陷阱 /
+  否定反转 / 多条件完整 / 上下文冲突 / 歧义识别，考「坏情况下会不会出洋相」
+
+文件 sha256 冻结版本，内容变更必须升版重建（被引用则跳过，保护历史结果）；
+加载时 fail-fast 校验分层覆盖与集内去重。
+
+### 6. VibeAgent：自然语言生成 RAG 工作流
+LangGraph + 沙箱执行，槽位化对话状态 + Prompt 优化 → 用自然语言描述出可执行的 RAG 链路。
+
+### 7. Agent 轨迹级评测
+原平台只能评「单轮问答」，装不下多步执行。Agent 评测单独建了一套链路：
+
+- **确定性 mock 工具环境**：15 个工具基于初始状态实现，写操作直接改状态，验收看终态而不是看模型说了什么
+- **轨迹采集**：OpenAI / Anthropic 消息、内部 steps、tau-bench actions、BFCL function_calls 统一收敛成步骤序列
+- **指标**：任务成功率、工具选择 P/R/F1、关键参数断言、轨迹匹配（严格/顺序无关/前缀）、步数效率、pass@k 稳定性
+- **失败归因**：模型推理 / 上下文缺失 / 工具错误 / 执行环境 / 超时五类，规则版先行，LLM 裁判可覆盖
+- **离线评测**：外部轨迹直接导入算指标，不消耗模型额度
+- **线上观测**：代理调用日志可还原成 Agent 轨迹（只读 `raw_request`，会话靠消息前缀指纹推断）；
+  没有任务定义时只算无监督指标，不假装给成功率，最后一轮停在工具调用就标 `incomplete`
+
+代价是基准为自建（40 条），不是 tau-bench / BFCL 官方集；工具环境是 mock，真实系统要另接沙箱。
+
+## 四、双协议代理怎么用
+
+对外暴露两套协议，Base URL 里带映射 id：
+
+```bash
+BASE="http://<host>/mm"
+KEY="sk-mx-<映射密钥>"
+
+# Anthropic 协议
+curl -sS -X POST "${BASE}/v1/messages" \
+  -H "x-api-key: ${KEY}" -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":1024,
+       "messages":[{"role":"user","content":"你好"}]}'
+
+# OpenAI 协议
+curl -sS -X POST "${BASE}/v1/chat/completions" \
+  -H "Authorization: Bearer ${KEY}" -H "content-type: application/json" \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"你好"}]}'
+```
+
+入站的 `model` 名字会被忽略，出站一律使用目标模型配置里的 `model_name`——
+所以客户端沿用自己习惯的模型名即可。
+
+## 五、安全：一次真实入侵的复盘
+
+**事件**：线上 worker 日志出现 `kombu.exceptions.ContentDisallowed: Refusing to deserialize
+untrusted content of type pickle`，消息体是一段 base64 编码的 RCE 载荷（扫内网 → 下二进制 → 执行）。
+
+**攻击链**：中间件 Redis 以 `0.0.0.0:6379` 暴露公网且口令弱 → 攻击者直接往 Celery broker
+队列写入原生消息 → 声明为 pickle content_type → 期望 worker 反序列化时执行。
+
+**为什么没得手**：Celery 的 `accept_content=["json"]` + Kombu 的非可信内容防护，
+载荷在反序列化闸口被拒。
+
+**但真正的短板不是 pickle，是暴露面**：攻击者不需要漏洞，只需要一个弱口令。
+Postgres / MinIO / Milvus 同样公网可达且弱口令；平台管理接口零鉴权。
+
+**整改**（详见 [安全事件复盘](docs/安全事件复盘.md)）：
+1. 管理口收回内网，对外只保留带密钥的推理端点
+2. 主密钥独立随机生成 + 密钥环 + 明文密钥迁移
+3. `tests/test_celery_security.py` 把序列化白名单钉成 CI 门禁
+4. `scripts/check_no_plaintext_secrets.py` 扫描仓库里的明文密钥，CI 不过即失败
+5. Celery URL 曾写成 `@property` 导致 `.env` 里的配置**静默不生效**——改为显式字段 + 回归测试
+
+## 六、工程化
+
+| 能力 | 实现 |
+|---|---|
+| 测试 | **66 个测试文件 / 556 个用例**，SQLite 内存库，CI 全绿 |
+| CI | 后端 pytest + 覆盖率 + 密钥扫描闸门、前端 tsc + build、镜像构建验证 |
+| 部署 | Docker Compose（单机）/ Kubernetes（`deploy/k8s/`：探针分离、最小权限、HPA、Ingress 只放行数据面） |
+| 可观测 | 就绪探针 `/api/v1/ready` 分项返回依赖健康；存活探针 `/api/v1/health` 只探进程 |
+
+**探针为什么要分开**：依赖抖动时 Pod 不该重启（重启治不了依赖问题），
+但必须被摘出负载均衡。两个探针各司其职，测试里也钉死了「降级必须 503、响应体结构一致」。
+
+## 七、快速开始
+
+```bash
+# 1. 中间件（Postgres / Redis / MinIO / Milvus）
+docker compose -f docker-compose.yml up -d
+
+# 2. 应用层（backend + worker + 前端网关）
+docker compose -f deploy/docker-compose.app.yml up -d --build
+
+# 3. 冒烟
+curl http://127.0.0.1:8380/api/v1/health
+curl http://127.0.0.1:8380/api/v1/ready
+```
 
 | 服务 | 端口 | 说明 |
-|-----|------|------|
-| PostgreSQL | 5432 | 数据库 |
-| Redis | 6379 | 缓存/队列 |
-| MinIO API | 9000 | 对象存储API |
-| MinIO Console | 9001 | MinIO管理界面 |
-| Milvus gRPC | 19530 | 向量数据库gRPC |
-| Milvus Health | 9091 | 健康检查 |
-| Milvus MinIO API | 9002 | Milvus内部MinIO |
-| Milvus MinIO Console | 9003 | Milvus内部MinIO管理 |
+|---|---|---|
+| 前端网关 | 8380 | SPA 静态托管 + `/api` 反代后端（生产建议只绑回环） |
+| backend | 8000（仅容器网络） | FastAPI |
+| PostgreSQL | 5432 | 业务数据 |
+| Redis | 6379 | broker(1) / result(2) 分库 |
+| MinIO | 9000 / 9001 | 对象存储 |
+| Milvus | 19530 | 向量索引 |
 
-## 项目结构
+## 八、目录结构
 
 ```
 jq-eval/
-├── backend/                 # 后端代码
+├── backend/
 │   ├── app/
-│   │   ├── api/v1/         # API路由（24个路由模块，219个端点）
-│   │   ├── core/           # 配置/数据库/Celery
-│   │   ├── models/         # SQLAlchemy 模型（46张业务表，跨方言类型层）
-│   │   ├── tasks/          # Celery 异步任务（评估/生成/解析/压测/爬虫）
-│   │   └── services/       # 业务服务（adapters/metrics/llm/graph/training_data/vibe_agent...）
-│   └── requirements.txt
-├── frontend/                # React 18 + Vite 前端
-│   └── src/
-│       ├── pages/          # 22个页面（懒加载路由）
-│       ├── api/            # 接口封装（axios 拦截器统一错误处理）
-│       ├── components/     # 通用组件
-│       ├── hooks/          # 轮询/WebSocket 复用钩子
-│       └── types/          # TS 类型定义
-├── docs/API.md             # API 文档
-├── docker-compose.yml      # 中间件编排
-├── .env.example            # 环境变量模板
-└── 需求说明.md              # 设计文档
+│   │   ├── api/v1/        # 26 个路由模块（proxy / evaluations / metrics / model_mappings ...）
+│   │   ├── core/          # 配置 / 数据库 / Celery / 加密
+│   │   ├── models/        # 56 张表的 SQLAlchemy 模型
+│   │   ├── services/      # 19 个业务服务（llm / metrics / agent_eval / adapters / milvus / graph ...）
+│   │   └── tasks/         # Celery 任务（评估 / 解析 / 压测 / 爬取）
+│   ├── scripts/           # 运维脚本（密钥迁移 / 密钥扫描）
+│   └── tests/             # 65 个测试文件
+├── frontend/src/pages/     # 23 个页面
+├── deploy/
+│   ├── docker-compose.app.yml
+│   └── k8s/               # Kubernetes 编排
+└── docs/                  # API 文档 / 压测报告 / 安全复盘
 ```
 
-## 架构亮点（面试重点）
+## 九、面试问答准备
 
-- **调用与评估分离的两段式设计**：先批量调用RAG/模型产出结果（invocation_results），评估任务可复用历史调用结果换指标重评，避免重复调用大模型浪费Token
-- **OpenAI/Anthropic 双协议代理**：入站请求统一转内部表示（protocol_converter），出站按目标模型协议转换，SSE流式透传，映射密钥鉴权（hmac比对），调用日志记录请求/响应/时延
-- **密钥静态加密**：上游 API 密钥与对外映射密钥 Fernet 加密落库，EncryptedText TypeDecorator 读写透明、历史明文渐进迁移，密钥轮换失败不留错误凭据
-- **指标插件化**：所有指标实现 BaseMetric 接口并注册 REGISTRY，前端"指标市场"动态勾选组合，检索指标与生成指标按评估阶段分组
-- **内置基准评测集**：两套原创中文基准随启动幂等入库——①综合问答基准（66 题，easy/medium/hard × simple/complex/multi_hop 全组合，考「会不会」）；②鲁棒性诊断基准（52 题 × 8 类探针：错误前提/应拒答/近义干扰/单位陷阱/否定反转/多条件完整/上下文冲突/歧义识别，考「坏情况下会不会出洋相」，逐探针拆解成绩直接定位失效模式）。文件 sha256 冻结版本，内容变更升版重建（被引用则跳过保护历史结果）；加载时 fail-fast 校验分层覆盖与集内去重，质量报告随数据集可查，新环境开箱即可跑「调用 → 评估 → 归因」
-- **多源数据同步**：Dify/FastGPT/n8n/自定义库 四种同步适配器，字段映射可配置，同步前先探测连接/预览Schema，快照机制保证历史可追溯
-- **Celery 工程化**：NullPool 规避 asyncpg 跨 event loop 连接崩溃；任务失败统一 rollback+重取+标记 FAILED；PROGRESS 状态实时上报；任务超时与 acks_late 配置
-- **前端工程化**：路由级代码分割 + vendor按依赖分包（echarts/antd/mermaid独立chunk）；轮询串行化防请求堆积；WebSocket 卸载防泄漏；统一错误拦截器
+**Q：为什么要把调用和评估拆开？**
+A：模型调用是成本大头。拆开后，换指标重评只跑评估阶段，Token 成本从「N 次调用」降到「1 次调用 + N 次本地计算」。
 
-## 功能特性
+**Q：为什么自己写指标而不用 RAGAS / EvalScope？**
+A：不是不用——我把它们作为外部指标接进来，同时保留自研指标。原因是外部指标的默认口径未必匹配业务，
+而指标市场要允许用户按场景自由组合；同时自研指标能接内部知识（比如"我们的正确率定义"）。
 
-- **RAG系统适配**: 支持Dify、Coze、FastGPT、n8n、自定义系统
-- **数据同步**: 从主流RAG系统数据库同步分片、QA数据
-- **指标市场**: 用户可勾选组合评估指标
-- **评估引擎**: Ragas + EvalScope + 自研指标
-- **根因分析**: 评估结果分析与调参建议
-- **badcase 分步归因**: 低分样本按链路环节分桶（调用失败 / gold 漏召 / 召回了没答好 / 链路正常 / 无检索轨迹 / 缺 gold 分片），`GET /evaluations/{id}/analysis` 直接给出各环节占比与瓶颈环，`GET /evaluations/{id}/results?attribution=retrieval_miss` 按环筛样本；跨系统对比（`POST /evaluations/compare`）逐题给出各系统归因，能看出同一道题在 A 系统漏召、在 B 系统答不好
-- **长任务落库韧性**: 远端 PG/Redis 抖动是常态（一次 RAG 调用或一批 ragas 要几分钟）。评估结果逐批落库、写失败换新 session 重试、终态按结果表重算（全部样本都有结果就 completed），调用批次同口径；取消标志读取失败只记日志、不推翻已算出的分数。`POST /evaluations/{id}/cancel?force=true` 给 worker 未领取的孤儿 running 任务一个库侧出口
-- **派发前置校验**: 所选指标含生成类（`requires_llm`）时，创建/运行/重试三处统一校验 LLM 模型是否配了 API Key 与 endpoint，缺凭据直接 400 并点名模型与被挡的指标，不再让任务进 worker 跑几分钟后回一段 langchain 内部报错
-- **空闲事务治理**: 进入长时间打分前先 `commit` 结束准备阶段的事务，两个数据库引擎统一带 `idle_in_transaction_session_timeout`（15min）。此前 worker 被强杀/断网会在远端 PG 留下"本地 socket 已消失、服务端仍挂着 idle in transaction"的幽灵连接，带着表锁常驻并把 `ALTER TABLE` 挡成 `LockNotAvailableError`
-- **调用批次取样范围**: 建批次可带 `qa_limit`/`qa_offset`（按题目创建顺序取样），几千题的大语料先跑 40 题试点，不必再复制一个重复数据集；创建、执行、重试补齐、终态反推四处共用同一份范围口径（`services/dataset/qa_scope.py`），`total_count` 与进度分母都按范围内条数算。两列可空，老批次行为不变（迁移 `005_add_batch_qa_scope.sql`）。复用该批次发起评估时评估也套同一份范围：实测 2556 题数据集挂 50 题批次，评估按整数据集取 QA，范围外题目没有调用结果、只能拿空上下文参与打分，`hit@k`/`recall` 被稀释成"像大面积漏召"的假数字，进度还因分母是 2556 一直停在 0%
-- **检索 gold 回填**: `POST /datasets/{id}/qa-records/backfill-targets` 按题目匹配只写 `target_chunk_ids`，不新增记录、不动答案与上下文——基准导入后 gold 为空（字段没认出、或只有页码没跟被测系统返回的 chunk id 对齐）时，原先只能重建数据集，而历史调用批次与评估都挂在旧 `dataset_id` 上，等于全部作废。默认只补空（`overwrite=true` 才覆盖），支持 `dry_run` 预演、题目空格/大小写归一化匹配、同题多份 gold 判为歧义并跳过；数据集页「导入数据」有「只补齐检索 gold」开关
-- **调用结果去重与排队态**: worker 被强杀后 Celery 会重投调用任务，旧实现每跑一条就追加一行，实测 5 题批次长出 6 行、`completed_count=6/total=5`——进度超 100%，下游评估还把同一题双计。现在写结果同事务删掉同题旧行（`_write(dedupe_qa_record_id=...)`），终态计数按「每条 QA 的最后一行」统计，历史重复行也不会顶穿 `total_count`。界面另按 `status=running && started_at is null` 显示「排队中」：派发时就置 running，而 worker 单并发（`--pool=solo`）时后面的批次要等几十分钟才真正领取，此前只能看着 0 进度的 running 猜是排队还是卡死
-- **重投幂等**: broker 断线重连后 kombu 会把"已投递未 ack"的消息再投一次，实测一个已取消的评估因此复活、重打 5 分钟 ragas 并撞上当天模型配额。调用任务与评估任务现在都拒绝终态重投（`completed`/`cancelled` 直接返回 `already_*`，不重新调用模型、不写新行），用户主动重跑仍走 `POST /run`、`/retry`（派发前先把状态置回 running）
-- **快照机制**: 历史数据冻结，保证可追溯
-- **检索轨迹与通道级归因**: 调用结果新增 `trace`（`InvocationResult.trace`，迁移 `006_add_invocation_trace.sql`），由接入层透传被测系统回传的检索轨迹（通用 HTTP 连接器按 `ask.trace_path` 取，默认响应里的 `trace`），落库前经 `compact_trace` 收拢（通道排序留 40 项、定位轮次留 8 轮、单条 48KB 封顶，并保留 `*_total` 以免把截断读成"没有"）。评估侧因此能在「漏召」之下再判一层：`/evaluations/{id}/analysis` 的 `retrieval_trace_analysis` 给出每路自己的 `hit@k`/`recall`/gold 最好名次，以及断点分布——`lost_in_fusion`（某一路已捞到且名次落在最终窗口内、却被融合排序挤出，该调配比或加 reranker）、`lost_in_truncation`（gold 在通道里的名次已经超出最终列表长度，是被 top-k 截断，只有调大 top-k 有用）、`channel_all_miss`（各通道都没有，该动分片和索引）是三种完全不同的修法；实测踩过：单通道 vector 路的 badcase 原本全被判成 `lost_in_fusion`，其实是通道回 40 条、最终留 20 条，gold 排第 29，按融合层去调权重不会有任何收益。`root_cause.sub_stage` 直接指出这一层（`top_k` / `fusion` / `index`），`/results?step=` 可按断点筛 badcase，`/results/{id}/trace` 取单条完整轨迹。没有轨迹的老系统一律记 `no_trace`，不会被误算成漏召
-- **单题调试与 profile 参数透传**: `POST /rag-systems/{id}/query` 也返回 `retrieval_ids` 与收纳后的 `trace`，跑整批之前就能同时确认「能不能连通」和「召回对不对」；连接配置里的 dict 值（如 RRF 权重 `{"vector": 3}`）能被 `{{weights}}` 原类型展开——此前只铺开标量，占位符会原样发出去，被对端按 dict 校验打回 422
-- **向量检索**: Milvus高性能向量检索
-- **调用与评估解耦**: 调用批次(Invocation)与评估(Evaluation)分离，支持复用调用结果重评（reuse_invocation），同一批对话可换指标/换模型反复评估
-- **模型调用映射代理**: 对外暴露 OpenAI/Anthropic 协议端点（/v1/chat/completions、/v1/messages），按映射转发到目标模型，协议自动互转，调用日志全量落库，支持流式
-- **大模型压测**: QPS上限探测与响应时间分布两种模式，直连模型或RAG系统，输出P50/P90/P99延迟、错误分类汇总与失败样本
-- **文档解析**: 集成 minerU 官方API批量解析 PDF/图片/Office 文档，解析产物入库支持二次评估
-- **训练数据质量评估**: 面向 LLM/Embedding/Reranker/DPO/奖励模型 等训练数据的专项指标引擎，输出质量标签与改进建议
-- **多模态嵌入评测**: 独立页面（`/mm-embeddings`）评测图文嵌入模型的检索排序能力。支持 MMEB 官方 jsonl 与通用 jsonl/zip 导入（图片自动入 MinIO、按内容哈希去重），OpenAI 兼容 content_array/messages 与 Gemini `batchEmbedContents` 两种协议，图片可选 base64 内联或预签名 URL；按查询统计 Recall@1/5/10、MRR@10、nDCG@10，支持 T→T / T→I / I→T / I→I 等模态分组宏平均，并提供「只看漏召」的逐条 badcase 与 Top-K 候选明细。全程不调用 LLM 打分，接口见 `docs/API.md` 第 10 节
-- **Prompt管理**: 提示词版本管理、A/B 对比与自动优化
-- **标注纠错闭环**: 评估结果可转标注任务，LLM辅助生成纠错建议
-- **VibeAgent**: 对话式生成 RAG 工作流（自然语言→Mermaid 流程图→可运行代码）
-- **知识图谱构建**: LightRAG 实体/关系抽取，构建知识图谱
+**Q：双协议代理的价值是什么？**
+A：把模型接入方和上游供应商解耦。客户端只会说 OpenAI 或 Anthropic 协议，上游可能任意一种，
+中间做表示层转换 + SSE 透传；换供应商时客户端零改动。
 
-## 技术栈
+**Q：Agent 场景下 tool calling 怎么处理？**
+A：内部表示里保留 `tool_calls`，出站按目标协议还原成 `tool_use` / `tool_calls`，
+入站再解析回统一结构。流式时 `input_json_delta` 会聚合成完整参数。
 
-| 层 | 技术 |
-|----|------|
-| 前端 | React 18 + TypeScript + Ant Design 5 + ECharts + Vite |
-| 后端 | Python 3.10+ / FastAPI (async) / SQLAlchemy 2 (asyncpg) |
-| 异步任务 | Celery + Redis（Beat 定时调度，任务进度实时上报） |
-| 存储 | PostgreSQL (JSONB) / Milvus (向量) / MinIO (对象) / Redis |
-| 评估 | Ragas / EvalScope / 自研指标引擎（检索与生成阶段解耦） |
-| LLM接入 | LangChain（统一超时/重试），多模型映射代理 |
+**Q：线上出过什么问题？**
+A：讲安全事件复盘那一条——重点不是"我们被攻击了"，而是"我们发现真正的短板是暴露面，
+于是把管理面和数据面分离、把弱口令换成独立强密钥、把防御写成了 CI 门禁"。
 
-## 常用命令
 
-```bash
-# 启动服务
-docker-compose up -d
+**Q：Agent 评测和 RAG 评测有什么本质区别？**
+A：RAG 评的是「一次问答的质量」，Agent 评的是「一段执行的过程与结果」。所以指标从答案质量扩到轨迹：任务是否完成、工具选得对不对、参数对不对、步数是否冗余、失败出在哪一环。数据模型也不同——要存步骤、工具调用与终态，这也是我没有把它塞进原有 QA 表的原因。
 
-# 停止服务
-docker-compose down
+**Q：怎么防止模型「嘴上说完成了」？**
+A：验收规则看的是环境终态（订单状态、工单字段、日程列表），不是看模型回复。工具环境是确定性的，写操作直接改状态，模型不调用工具就改不了状态，任务自然判失败。
 
-# 停止并删除数据卷
-docker-compose down -v
+**Q：失败归因怎么保证不是拍脑袋？**
+A：规则版有明确优先级（超时 > 执行环境 > 工具报错 > 循环调用 > 漏调工具 > 参数不符），LLM 裁判只在规则结论之外做覆盖，裁判调用失败不影响主流程，结论来源会记录在 details 里。
+**Q：这套东西怎么保证不是纸上谈兵？**
+A：数字都在本文顶部，全部来自仓库实测：543 个用例、35 次真实压测调用、一次真实入侵处置。
 
-# 查看服务日志
-docker-compose logs -f [service_name]
+**Q：如果让你再做一遍，哪里会改？**
+A：1）指标层补 GPU 显存/首 token 成本维度；2）评估结果做趋势回归（同一 dataset 跨版本对比）；
+3）压测补故障注入（上游超时/限流）下的退避与熔断验证。
 
-# 重启单个服务
-docker-compose restart milvus
-```
+## 十、已知边界
 
-## 本地启动指南（开发环境）
+- 压测样本量为 35 次（冒烟级基线），严肃容量规划需要每档 ≥ 200 次。
+- 上游为公有云模型，延迟受其排队与思考深度影响，不代表私有化部署表现。
+- Milvus 集合管理尚有手工操作，未完全平台化。
+- Agent 基准是自建的 40 条中文任务，不是 tau-bench / BFCL 官方集；外部格式可导入，但未做官方集一键适配。
+- Agent 工具环境为确定性 mock，不接真实外部系统；只覆盖单 Agent，多 Agent 协同与人工接管率尚未评测。
+- 代理日志还原的观测轨迹没有任务定义，只算无监督指标；会话切分受客户端上下文压缩影响，可能把一段对话切成多条。
+- 部分历史模型密钥因旧密钥丢失已不可恢复，相关模型与映射已停用。
 
-> 以下命令在 Windows（PowerShell）下验证过，Linux/Mac 差异之处已标注。
+## License
 
-### 0. 前置要求
-
-- Python 3.10+（开发与测试验证环境为 3.10，3.11/3.12 兼容）
-- Node.js 18+、pnpm（`npm i -g pnpm`）
-- Docker（用于中间件）
-
-### 1. 配置环境变量
-
-```bash
-# 在项目根目录执行（首次）
-cp .env.example .env
-```
-
-`.env` 已默认指向 localhost 的中间件，如需修改连接信息直接编辑该文件。
-
-### 2. 启动中间件
-
-```bash
-docker-compose up -d
-# 验证
-curl http://localhost:9091/healthz   # Milvus
-```
-
-### 3. 启动后端（端口 8000）
-
-```powershell
-cd backend
-
-# 首次：创建虚拟环境并安装依赖
-python -m venv venv
-venv\Scripts\pip install -r requirements.txt
-
-# 后续启动（dev.py = uvicorn --reload，但修掉了 Windows 上的重载卡死）
-venv\Scripts\Activate.ps1
-python dev.py
-```
-
-Linux/Mac：
-
-```bash
-cd backend
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt
-source venv/bin/activate
-python dev.py
-```
-
-验证：
-
-- 健康检查：http://localhost:8000/health → `{"status":"healthy",...}`
-- API 文档：http://localhost:8000/docs
-
-### 4. 启动前端（端口 3000，新开终端）
-
-```powershell
-cd frontend
-
-# 首次：安装依赖
-pnpm install
-
-# 后续启动
-pnpm dev
-```
-
-访问 http://localhost:3000，Vite 已将 `/api` 代理到后端 8000 端口，无需额外配置跨域。
-
-### 5. 启动 Celery Worker（异步任务必需，新开终端）
-
-评估任务、测试集生成、数据同步、爬虫等长耗时操作都走 Celery，不启动则页面任务会一直停留在等待状态。
-
-```powershell
-cd backend
-.venv\Scripts\Activate.ps1
-# Windows 必须加 --pool=solo
-celery -A app.core.celery_app worker --pool=solo --loglevel=info
-```
-
-Linux/Mac：
-
-```bash
-cd backend
-source .venv/bin/activate
-celery -A app.core.celery_app worker --loglevel=info
-```
-
-### 6. 启动 Celery Beat（可选，定时任务调度）
-
-只有定时抓取 RSS 新闻源等周期任务需要，按需启动：
-
-```powershell
-cd backend
-.venv\Scripts\Activate.ps1
-celery -A app.core.celery_app beat --loglevel=info
-```
-
-### 启动检查清单
-
-| 检查项 | 命令/地址 | 预期 |
-|-------|----------|------|
-| Milvus | `curl http://localhost:9091/healthz` | OK |
-| 后端 | http://localhost:8000/health | `{"status":"healthy"}` |
-| 前端 | http://localhost:3000 | 页面正常渲染 |
-| 前端代理 | http://localhost:3000/api/v1/health | 返回后端健康 JSON |
-| 就绪检查 | http://localhost:8000/api/v1/ready | 全依赖正常 200 ready；任一中间件失联 503 degraded（分项在 body） |
-
-### 常见问题
-
-- **后端启动报 `SyntaxError` / 接口 500**：确认在项目根目录创建了 `.env`，且中间件容器已启动。
-- **前端依赖安装后 vite 启动报 esbuild 错误**：pnpm 可能拦截了构建脚本，执行 `pnpm approve-builds` 勾选 esbuild 后重装。
-- **评估任务一直 pending**：Celery Worker 未启动，见第 5 步。
-- **端口占用**：后端默认 8000、前端默认 3000，可在启动命令或 `frontend/vite.config.ts` 中调整。
-
-## 测试
-
-```bash
-cd backend
-source venv/bin/activate   # Windows: .env\Scripts\Activate.ps1
-pytest                     # 94 个用例，SQLite 内存库，无需任何中间件，秒级完成
-```
-
-测试体系说明：模型层通过 `app/core/db_types.py` 的跨方言类型（UUIDType/JSONType/ArrayType）
-在 PostgreSQL（生产）与 SQLite（测试）间共享同一套定义；回归测试覆盖路由注册顺序
-（静态路由防 `/{uuid}` 遮蔽）、任务派发状态机（running/回滚）、协作式取消、分页稳定性、
-数据导入健壮性、子资源归属校验、双协议代理端到端链路、自研指标数学正确性，
-以及 Celery 配置自省（非法键/Beat 任务名/URL 漂移）与 /ready 就绪探针降级语义。
-
-CI：GitHub Actions（backend pytest + frontend tsc/build），push/PR 自动触发。
-
-## 开发
-
-- 设计文档：[需求说明.md](./需求说明.md)
-- API 接口文档：[docs/API.md](./docs/API.md)（核心接口；全部 219 个端点可启动后端后访问 http://localhost:8000/docs 查看交互式文档）
-- 检索与分析思路：[检索分析.md](./检索分析.md)
+MIT
