@@ -8,8 +8,8 @@
 # 用法（在服务器 /opt/jq-eval 下）：
 #   docker compose -f deploy/docker-compose.app.yml up -d --build
 #
-# 端口选择依据：宿主 8000 已被其他 uvicorn 服务占用、3000 被 new-api 占用，
-# 故前端网关用 8380（部署前已实测空闲）。
+# 前端网关的宿主绑定与端口由 FRONTEND_BIND / FRONTEND_PORT 决定（默认 127.0.0.1:8380，
+# 部署前已实测空闲）；后端连中间件用容器网络内端口，由下方 *_PORT 变量决定。
 name: jqeval-app
 
 x-backend-env: &backend-env
@@ -17,20 +17,21 @@ x-backend-env: &backend-env
   APP_DEBUG: "false"
   # 中间件全部走容器名（同网络 DNS），不再指向公网 IP
   POSTGRES_HOST: jqeval-postgres
-  POSTGRES_PORT: "5432"
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   POSTGRES_DB: jqeval
   POSTGRES_USER: jqeval
   POSTGRES_PASSWORD: jqeval123
   REDIS_HOST: jqeval-redis
-  REDIS_PORT: "6379"
+  REDIS_PORT: ${REDIS_PORT:-6379}
   REDIS_PASSWORD: jqeval123
   MINIO_HOST: jqeval-minio
+  MINIO_PORT: ${MINIO_PORT:-9000}
   MINIO_ACCESS_KEY: minioadmin
   MINIO_SECRET_KEY: minioadmin123
   MINIO_BUCKET: jqeval
   MINIO_SECURE: "false"
   MILVUS_HOST: jqeval-milvus
-  MILVUS_PORT: "19530"
+  MILVUS_PORT: ${MILVUS_PORT:-19530}
   MILVUS_COLLECTION_PREFIX: jqeval
   # 生产密钥用 deploy/.env 覆盖（JQEVAL_SECRET_KEY / JQEVAL_JWT_SECRET_KEY）
   SECRET_KEY: ${JQEVAL_SECRET_KEY:-jqeval-secret-key-change-me}
@@ -85,7 +86,7 @@ services:
     # 只绑回环：管理界面与无鉴权管理 API 不再直接暴露公网，
     # 外网入口统一走宿主机 nginx（/mm/ 代理路径），改这里即可放开
     ports:
-      - "127.0.0.1:8380:80"
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8380}:80"
     depends_on:
       backend:
         condition: service_healthy

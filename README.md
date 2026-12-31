@@ -178,14 +178,14 @@ curl -sS -X POST "${BASE}/v1/chat/completions" \
 **事件**：线上 worker 日志出现 `kombu.exceptions.ContentDisallowed: Refusing to deserialize
 untrusted content of type pickle`，消息体是一段 base64 编码的 RCE 载荷（扫内网 → 下二进制 → 执行）。
 
-**攻击链**：中间件 Redis 以 `0.0.0.0:6379` 暴露公网且口令弱 → 攻击者直接往 Celery broker
+**攻击链**：中间件 Redis 以宿主全网卡地址暴露公网、口令是仓库里的默认弱口令 → 攻击者直接往 Celery broker
 队列写入原生消息 → 声明为 pickle content_type → 期望 worker 反序列化时执行。
 
 **为什么没得手**：Celery 的 `accept_content=["json"]` + Kombu 的非可信内容防护，
 载荷在反序列化闸口被拒。
 
 **但真正的短板不是 pickle，是暴露面**：攻击者不需要漏洞，只需要一个弱口令。
-Postgres / MinIO / Milvus 同样公网可达且弱口令；平台管理接口零鉴权。
+其余中间件同样全网卡发布且沿用仓库默认口令；平台管理接口零鉴权。
 
 **整改**（详见 [安全事件复盘](docs/安全事件复盘.md)）：
 1. 管理口收回内网，对外只保留带密钥的推理端点
@@ -229,18 +229,21 @@ docker compose -f docker-compose.yml up -d
 docker compose -f deploy/docker-compose.app.yml up -d --build
 
 # 3. 冒烟
-curl http://127.0.0.1:8380/api/v1/health
-curl http://127.0.0.1:8380/api/v1/ready
+GW="${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8380}"
+curl "http://${GW}/api/v1/health"
+curl "http://${GW}/api/v1/ready"
 ```
 
-| 服务 | 端口 | 说明 |
+| 服务 | 绑定 / 端口（配置项） | 说明 |
 |---|---|---|
-| 前端网关 | 8380 | SPA 静态托管 + `/api` 反代后端（生产建议只绑回环） |
-| backend | 8000（仅容器网络） | FastAPI |
-| PostgreSQL | 5432 | 业务数据 |
-| Redis | 6379 | broker(1) / result(2) 分库 |
-| MinIO | 9000 / 9001 | 对象存储 |
-| Milvus | 19530 | 向量索引 |
+| 前端网关 | `FRONTEND_BIND:FRONTEND_PORT`（默认 `127.0.0.1:8380`） | SPA 静态托管 + `/api` 反代后端（默认只绑回环） |
+| backend | 仅容器网络 | FastAPI |
+| PostgreSQL | `POSTGRES_BIND:POSTGRES_HOST_PORT` | 业务数据 |
+| Redis | `REDIS_BIND:REDIS_HOST_PORT` | broker(1) / result(2) 分库 |
+| MinIO | `MINIO_BIND:MINIO_HOST_PORT` / `MINIO_CONSOLE_*` | 对象存储 |
+| Milvus | `MILVUS_BIND:MILVUS_HOST_PORT` | 向量索引 |
+
+端口与绑定地址的变量定义、默认值与收敛方式见 `.env.example`（中间件）与 `deploy/.env.example`（应用层）。
 
 ## 八、目录结构
 

@@ -11,6 +11,7 @@
 #   1. direct_llm 适配器：空 content → success=False + 可读错误；
 #   2. 调用任务：尊重 adapter 的 success 标志，落库为 failed。
 import json
+import os
 
 import httpx
 import pytest
@@ -248,11 +249,17 @@ async def test_upstream_gateway_error_says_it_is_not_a_client_timeout(monkeypatc
     assert "无效" in resp.error, "应明确指出调大 llm_timeout 无效"
 
 
+# 排查样本的地址不写死真实主机：需要换成自己的目标时用环境变量覆盖。
+_KEYLESS_HOST = os.getenv("JQEVAL_TEST_LLM_HOST", "llm.example.internal")
+_KEYLESS_PORT = os.getenv("JQEVAL_TEST_LLM_PORT", "3000")
+_KEYLESS_ENDPOINT = f"http://{_KEYLESS_HOST}:{_KEYLESS_PORT}/v1"
+
+
 def _keyless_adapter() -> DirectLLMAdapter:
     """模型配置里没填 API Key——线上真实状态（模型「glm-5.3-flash」）"""
     return DirectLLMAdapter({
         "api_key": "",
-        "api_endpoint": "http://203.0.113.10:3000/v1",
+        "api_endpoint": _KEYLESS_ENDPOINT,
         "model_name": "glm-5.3-flash",
         "provider": "openai",
     })
@@ -272,7 +279,7 @@ async def test_missing_api_key_reports_which_model_to_fix():
     assert resp.answer == ""
     assert "API Key" in resp.error
     assert "glm-5.3-flash" in resp.error, "必须点名是哪个模型"
-    assert "203.0.113.10:3000" in resp.error, "必须给出地址以便定位"
+    assert f"{_KEYLESS_HOST}:{_KEYLESS_PORT}" in resp.error, "必须给出地址以便定位"
     assert "Illegal header value" not in resp.error, "不能把 httpx 天书透出"
 
 
